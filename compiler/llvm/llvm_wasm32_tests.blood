@@ -1321,7 +1321,9 @@ test "wasm32 narrowed signed i64 results sign-extend and their errno check types
         assert u_ir.contains("declare i32 @strlen(ptr nocapture readonly) nounwind readonly")
         assert u_ir.contains("sext i32 %cszr_") && !u_ir.contains("zext i32 %cszr_")
         assert u_ir.contains("icmp slt i64 ")
-        assert u_ir.contains("icmp ne i32 %cbraw_") && u_ir.contains("icmp slt i32 %cbraw_")
+        assert u_ir.contains("trunc i32 %cbraw_")
+        assert u_ir.contains("icmp slt i32 %cbraw_")
+        assert u_ir.contains("icmp ugt i32 %cbraw_")
         assert !u_ir.contains("icmp slt i64 %cbraw_")
         let cc = ir_judge_cc()
         assert cc != ""

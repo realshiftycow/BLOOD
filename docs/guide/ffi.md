@@ -59,7 +59,7 @@ pub struct Quad {
 - Imports: `extern service` + `ffi.symbols`; `common: Link { ld_flags: ["--allow-undefined"] }` (own pkg).
 - Buffers: `[T]`/`mut [T]`, `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` `x >>> 0`, `u64` `BigInt`; refresh views on `memory.grow`.
 - Scratch: `e.blood_alloc(n, 16) >>> 0` (0=fail), `e.blood_free(p, n)`; run `__wasm_call_ctors()` once if exported.
-- Host `bool`: `0`/`1` (`@export`/`@c_fn`, by-val unpadded 1-leaf record: bit 0; import/cb/`mut`: low byte != 0); narrow ints/tags cut to width.
+- Host `bool`: pass `0`/`1`; values `> 1` trap `assertion_failed` at every FFI crossing (low byte for `bool` and 1-leaf records, full width for wider C ints); narrow ints/enum tags cut to width.
 - Traps: after a trap, framed exports, `main`, `blood_alloc`/`blood_free` reject re-entry. Discard the instance on any escaping trap/exception (no Wasm EH: an outer host-import throw stays unlatched).
 
 See also: `blood guide std`, `blood map --sig 'abi.*'`.

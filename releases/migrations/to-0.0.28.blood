@@ -2,6 +2,15 @@
 //
 // Struct-field additions and behavioral changes are recorded as type-keyed
 // `.Note` entries because fields are not top-level items.
+//
+// Other wire/behavioral changes without a single-symbol rewrite (for UPGRADE.md):
+// - Incoming foreign `bool` values greater than `1` now trap `assertion_failed`
+//   across all FFI crossings (`@export`/`@c_fn`, `extern service` returns and
+//   `mut bool` out-parameters, C callbacks, Objective-C blocks, and Wasm32
+//   by-value single-leaf `bool` records) instead of reading bit 0 or
+//   normalizing any nonzero value to `true`. Pass strictly `0` or `1` from C
+//   and WebAssembly callers, and bind C functions returning arbitrary nonzero
+//   values (such as Win32 `BOOL`) as an integer instead of `bool`.
 
 Migration {
     schema_version: 1
