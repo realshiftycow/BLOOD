@@ -177,6 +177,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `ffv1` (early) | reads and writes FFV1 lossless video frames | pure |
 | `flac` (early) | reads and writes FLAC audio | pure |
 | `gpu` | building blocks for GPU hosts, with a simulator for tests | pure |
+| `gpu_runtime` (early, workspace-only) | native Metal and Vulkan 1.3 providers for `gpu` | `ffi` |
 | `image` | decodes, resizes and encodes images, also from C and WebAssembly | pure |
 | `image.cabi` | decodes, resizes and encodes images, also from C and WebAssembly | `ffi` |
 | `materials` | twenty OpenPBR materials and procedural surfaces | pure |

@@ -1,0 +1,14 @@
+/// Availability is independent of the timestamp value, which can legitimately be zero.
+namespace gpu_runtime
+
+priv fn mark_query(mut written: [u64], index: u32) {
+    written[(index / 64u32).to_u64()] |= 1u64 << (index % 64u32)
+}
+
+// Both providers check first/count against the query set size before this call.
+priv fn queries_written(written: [u64], first: u32, count: u32) -> bool {
+    for i in first..first + count {
+        if (written[(i / 64u32).to_u64()] & (1u64 << (i % 64u32))) == 0u64 { return false }
+    }
+    true
+}

@@ -1,0 +1,630 @@
+/// Vulkan 1.3 runtime loader: platform dynamic-library entry points, memcpy address helpers,
+/// @indirect entry points for every Vulkan call the provider makes, and the function-pointer table.
+namespace gpu_runtime
+
+/// Platform loader entry points, memcpy address helpers, and indirect Vulkan 1.3 entry points.
+/// Loader symbols are gated per target OS. @indirect entry points and memcpy work on every target.
+pub extern service VkSys {
+    @target(os: "linux")
+    pub fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "linux")
+    pub fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "linux")
+    pub fn dlclose(handle: u64) -> i32 = "dlclose"
+
+    @target(os: "windows")
+    pub fn load_library_ex_a(path: std.ffi.CStr, file: u64, flags: u32) -> u64 = "LoadLibraryExA"
+    @target(os: "windows")
+    pub fn get_proc_address(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    @target(os: "windows")
+    pub fn free_library(module: u64) -> i32 = "FreeLibrary"
+
+    pub fn copy_to_addr(dst: u64, @ptr src: [u8], len: u64) -> u64 = "memcpy"
+    pub fn copy_from_addr(@ptr mut dst: [u8], src: u64, len: u64) -> u64 = "memcpy"
+
+    // Address-of helpers use a zero-length memcpy whose return value is the first pointer.
+    // Callers pass the same non-null slice twice and 0u64 for the length. Guard empty slices
+    // with `0u64` before calling so a null backing pointer never reaches memcpy.
+    pub fn addr_of_u8(@ptr src: [u8], @ptr src2: [u8], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_u32(@ptr src: [u32], @ptr src2: [u32], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_u64(@ptr src: [u64], @ptr src2: [u64], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_f32(@ptr src: [f32], @ptr src2: [f32], zero: u64) -> u64 = "memcpy"
+
+    pub fn addr_of_application_info(@ptr src: [VkApplicationInfo], @ptr src2: [VkApplicationInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_device_queue_create_info(@ptr src: [VkDeviceQueueCreateInfo], @ptr src2: [VkDeviceQueueCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_memory_dedicated_allocate_info(@ptr src: [VkMemoryDedicatedAllocateInfo], @ptr src2: [VkMemoryDedicatedAllocateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_external_memory_image_create_info(@ptr src: [VkExternalMemoryImageCreateInfo], @ptr src2: [VkExternalMemoryImageCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_external_memory_buffer_create_info(@ptr src: [VkExternalMemoryBufferCreateInfo], @ptr src2: [VkExternalMemoryBufferCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_export_memory_allocate_info(@ptr src: [VkExportMemoryAllocateInfo], @ptr src2: [VkExportMemoryAllocateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_import_memory_fd_info_khr(@ptr src: [VkImportMemoryFdInfoKHR], @ptr src2: [VkImportMemoryFdInfoKHR], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_memory_get_fd_info_khr(@ptr src: [VkMemoryGetFdInfoKHR], @ptr src2: [VkMemoryGetFdInfoKHR], zero: u64) -> u64 = "memcpy"
+
+    pub fn addr_of_descriptor_set_layout_binding(@ptr src: [VkDescriptorSetLayoutBinding], @ptr src2: [VkDescriptorSetLayoutBinding], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_descriptor_set_layout_binding_flags_create_info(@ptr src: [VkDescriptorSetLayoutBindingFlagsCreateInfo], @ptr src2: [VkDescriptorSetLayoutBindingFlagsCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_descriptor_pool_size(@ptr src: [VkDescriptorPoolSize], @ptr src2: [VkDescriptorPoolSize], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_descriptor_buffer_info(@ptr src: [VkDescriptorBufferInfo], @ptr src2: [VkDescriptorBufferInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_descriptor_image_info(@ptr src: [VkDescriptorImageInfo], @ptr src2: [VkDescriptorImageInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_write_descriptor_set(@ptr src: [VkWriteDescriptorSet], @ptr src2: [VkWriteDescriptorSet], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_copy_descriptor_set(@ptr src: [VkCopyDescriptorSet], @ptr src2: [VkCopyDescriptorSet], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_push_constant_range(@ptr src: [VkPushConstantRange], @ptr src2: [VkPushConstantRange], zero: u64) -> u64 = "memcpy"
+
+    pub fn addr_of_pipeline_shader_stage(@ptr src: [VkPipelineShaderStageCreateInfo], @ptr src2: [VkPipelineShaderStageCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_vertex_input_binding(@ptr src: [VkVertexInputBindingDescription], @ptr src2: [VkVertexInputBindingDescription], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_vertex_input_attribute(@ptr src: [VkVertexInputAttributeDescription], @ptr src2: [VkVertexInputAttributeDescription], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_pipeline_vertex_input_state(@ptr src: [VkPipelineVertexInputStateCreateInfo], @ptr src2: [VkPipelineVertexInputStateCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_pipeline_input_assembly_state(@ptr src: [VkPipelineInputAssemblyStateCreateInfo], @ptr src2: [VkPipelineInputAssemblyStateCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_pipeline_viewport_state(@ptr src: [VkPipelineViewportStateCreateInfo], @ptr src2: [VkPipelineViewportStateCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_pipeline_rasterization_state(@ptr src: [VkPipelineRasterizationStateCreateInfo], @ptr src2: [VkPipelineRasterizationStateCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_pipeline_multisample_state(@ptr src: [VkPipelineMultisampleStateCreateInfo], @ptr src2: [VkPipelineMultisampleStateCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_pipeline_depth_stencil_state(@ptr src: [VkPipelineDepthStencilStateCreateInfo], @ptr src2: [VkPipelineDepthStencilStateCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_pipeline_color_blend_attachment(@ptr src: [VkPipelineColorBlendAttachmentState], @ptr src2: [VkPipelineColorBlendAttachmentState], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_pipeline_color_blend_state(@ptr src: [VkPipelineColorBlendStateCreateInfo], @ptr src2: [VkPipelineColorBlendStateCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_pipeline_dynamic_state(@ptr src: [VkPipelineDynamicStateCreateInfo], @ptr src2: [VkPipelineDynamicStateCreateInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_pipeline_rendering_create_info(@ptr src: [VkPipelineRenderingCreateInfo], @ptr src2: [VkPipelineRenderingCreateInfo], zero: u64) -> u64 = "memcpy"
+
+    pub fn addr_of_buffer_copy(@ptr src: [VkBufferCopy], @ptr src2: [VkBufferCopy], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_buffer_image_copy(@ptr src: [VkBufferImageCopy], @ptr src2: [VkBufferImageCopy], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_image_copy(@ptr src: [VkImageCopy], @ptr src2: [VkImageCopy], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_viewport(@ptr src: [VkViewport], @ptr src2: [VkViewport], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_rect2d(@ptr src: [VkRect2D], @ptr src2: [VkRect2D], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_clear_value(@ptr src: [VkClearValue], @ptr src2: [VkClearValue], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_submit_info(@ptr src: [VkSubmitInfo], @ptr src2: [VkSubmitInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_submit_info2(@ptr src: [VkSubmitInfo2], @ptr src2: [VkSubmitInfo2], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_semaphore_submit_info(@ptr src: [VkSemaphoreSubmitInfo], @ptr src2: [VkSemaphoreSubmitInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_command_buffer_submit_info(@ptr src: [VkCommandBufferSubmitInfo], @ptr src2: [VkCommandBufferSubmitInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_rendering_attachment_info(@ptr src: [VkRenderingAttachmentInfo], @ptr src2: [VkRenderingAttachmentInfo], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_memory_barrier2(@ptr src: [VkMemoryBarrier2], @ptr src2: [VkMemoryBarrier2], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_buffer_memory_barrier2(@ptr src: [VkBufferMemoryBarrier2], @ptr src2: [VkBufferMemoryBarrier2], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_image_memory_barrier2(@ptr src: [VkImageMemoryBarrier2], @ptr src2: [VkImageMemoryBarrier2], zero: u64) -> u64 = "memcpy"
+
+    pub fn addr_of_physical_device_features(@ptr src: [VkPhysicalDeviceFeatures], @ptr src2: [VkPhysicalDeviceFeatures], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_physical_device_features2(@ptr src: [VkPhysicalDeviceFeatures2], @ptr src2: [VkPhysicalDeviceFeatures2], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_physical_device_vulkan13_features(@ptr src: [VkPhysicalDeviceVulkan13Features], @ptr src2: [VkPhysicalDeviceVulkan13Features], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_physical_device_vulkan12_features(@ptr src: [VkPhysicalDeviceVulkan12Features], @ptr src2: [VkPhysicalDeviceVulkan12Features], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_physical_device_acceleration_structure_features_khr(@ptr src: [VkPhysicalDeviceAccelerationStructureFeaturesKHR], @ptr src2: [VkPhysicalDeviceAccelerationStructureFeaturesKHR], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_physical_device_ray_query_features_khr(@ptr src: [VkPhysicalDeviceRayQueryFeaturesKHR], @ptr src2: [VkPhysicalDeviceRayQueryFeaturesKHR], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_physical_device_dynamic_rendering_features(@ptr src: [VkPhysicalDeviceDynamicRenderingFeatures], @ptr src2: [VkPhysicalDeviceDynamicRenderingFeatures], zero: u64) -> u64 = "memcpy"
+    pub fn addr_of_physical_device_synchronization2_features(@ptr src: [VkPhysicalDeviceSynchronization2Features], @ptr src2: [VkPhysicalDeviceSynchronization2Features], zero: u64) -> u64 = "memcpy"
+
+    // ---- Global and instance entry points -----------------------------------
+    @indirect pub fn get_instance_proc_addr(fp: u64, instance: u64, name: std.ffi.CStr) -> u64
+    @indirect pub fn enumerate_instance_extension_properties_null(fp: u64, layer_name: u64, mut count: u32, properties: u64) -> i32
+    @indirect pub fn enumerate_instance_extension_properties_arr(fp: u64, layer_name: u64, mut count: u32, @ptr mut properties: [u8]) -> i32
+    @indirect pub fn create_instance(fp: u64, @ptr create_info: [VkInstanceCreateInfo], allocator: u64, mut instance: u64) -> i32
+    @indirect pub fn destroy_instance(fp: u64, instance: u64, allocator: u64)
+    @indirect pub fn enumerate_physical_devices_null(fp: u64, instance: u64, mut count: u32, devices: u64) -> i32
+    @indirect pub fn enumerate_physical_devices_arr(fp: u64, instance: u64, mut count: u32, @ptr mut devices: [u64]) -> i32
+    @indirect pub fn get_physical_device_properties(fp: u64, physical_device: u64, @ptr mut properties: [u32])
+    @indirect pub fn get_physical_device_properties2(fp: u64, physical_device: u64, @ptr mut properties: [u64])
+    @indirect pub fn get_physical_device_format_properties(fp: u64, physical_device: u64, format: u32, @ptr mut properties: [VkFormatProperties])
+    @indirect pub fn get_physical_device_image_format_properties(fp: u64, physical_device: u64, format: u32, image_type: u32, tiling: u32, usage: u32, flags: u32, @ptr mut properties: [u64]) -> i32
+    @indirect pub fn get_physical_device_features2(fp: u64, physical_device: u64, @ptr mut features: [VkPhysicalDeviceFeatures2])
+    @indirect pub fn get_physical_device_memory_properties(fp: u64, physical_device: u64, @ptr mut properties: [VkPhysicalDeviceMemoryProperties])
+    @indirect pub fn get_physical_device_queue_family_properties_null(fp: u64, physical_device: u64, mut count: u32, properties: u64)
+    @indirect pub fn get_physical_device_queue_family_properties_arr(fp: u64, physical_device: u64, mut count: u32, @ptr mut properties: [u32])
+    @indirect pub fn enumerate_device_extension_properties_null(fp: u64, physical_device: u64, layer_name: u64, mut count: u32, properties: u64) -> i32
+    @indirect pub fn enumerate_device_extension_properties_arr(fp: u64, physical_device: u64, layer_name: u64, mut count: u32, @ptr mut properties: [u8]) -> i32
+    @indirect pub fn create_device(fp: u64, physical_device: u64, @ptr create_info: [VkDeviceCreateInfo], allocator: u64, mut device: u64) -> i32
+    @indirect pub fn get_device_proc_addr(fp: u64, device: u64, name: std.ffi.CStr) -> u64
+
+    // ---- Optional instance-level KHR entry points ---------------------------
+    @indirect pub fn destroy_surface_khr(fp: u64, instance: u64, surface: u64, allocator: u64)
+    @indirect pub fn create_wayland_surface_khr(fp: u64, instance: u64, @ptr create_info: [VkWaylandSurfaceCreateInfoKHR], allocator: u64, mut surface: u64) -> i32
+    @indirect pub fn create_xcb_surface_khr(fp: u64, instance: u64, @ptr create_info: [VkXcbSurfaceCreateInfoKHR], allocator: u64, mut surface: u64) -> i32
+    @indirect pub fn create_win32_surface_khr(fp: u64, instance: u64, @ptr create_info: [VkWin32SurfaceCreateInfoKHR], allocator: u64, mut surface: u64) -> i32
+    @indirect pub fn get_physical_device_surface_capabilities_khr(fp: u64, physical_device: u64, surface: u64, @ptr mut capabilities: [u32]) -> i32
+    @indirect pub fn get_physical_device_surface_support_khr(fp: u64, physical_device: u64, family: u32, surface: u64, mut supported: u32) -> i32
+    // Surface formats are pairs of u32s; present modes are single u32s. Counts are in elements.
+    @indirect pub fn get_surface_values_khr_null(fp: u64, physical_device: u64, surface: u64, mut count: u32, values: u64) -> i32
+    @indirect pub fn get_surface_values_khr_arr(fp: u64, physical_device: u64, surface: u64, mut count: u32, @ptr mut values: [u32]) -> i32
+
+    // ---- Device and queue entry points --------------------------------------
+    @indirect pub fn destroy_device(fp: u64, device: u64, allocator: u64)
+    @indirect pub fn get_device_queue(fp: u64, device: u64, queue_family_index: u32, queue_index: u32, mut queue: u64)
+    @indirect pub fn device_wait_idle(fp: u64, device: u64) -> i32
+    @indirect pub fn queue_submit(fp: u64, queue: u64, submit_count: u32, @ptr submits: [VkSubmitInfo], fence: u64) -> i32
+    @indirect pub fn queue_wait_idle(fp: u64, queue: u64) -> i32
+
+    // ---- Memory entry points ------------------------------------------------
+    @indirect pub fn allocate_memory(fp: u64, device: u64, @ptr allocate_info: [VkMemoryAllocateInfo], allocator: u64, mut memory: u64) -> i32
+    @indirect pub fn free_memory(fp: u64, device: u64, memory: u64, allocator: u64)
+    @indirect pub fn map_memory(fp: u64, device: u64, memory: u64, offset: u64, size: u64, flags: u32, mut data: u64) -> i32
+    @indirect pub fn unmap_memory(fp: u64, device: u64, memory: u64)
+
+    // ---- Buffer entry points ------------------------------------------------
+    @indirect pub fn create_buffer(fp: u64, device: u64, @ptr create_info: [VkBufferCreateInfo], allocator: u64, mut buffer: u64) -> i32
+    @indirect pub fn destroy_buffer(fp: u64, device: u64, buffer: u64, allocator: u64)
+    @indirect pub fn get_buffer_memory_requirements(fp: u64, device: u64, buffer: u64, @ptr mut requirements: [VkMemoryRequirements])
+    @indirect pub fn bind_buffer_memory(fp: u64, device: u64, buffer: u64, memory: u64, memory_offset: u64) -> i32
+
+    // ---- Image, image view, and sampler entry points ------------------------
+    @indirect pub fn create_image(fp: u64, device: u64, @ptr create_info: [VkImageCreateInfo], allocator: u64, mut image: u64) -> i32
+    @indirect pub fn destroy_image(fp: u64, device: u64, image: u64, allocator: u64)
+    @indirect pub fn get_image_memory_requirements(fp: u64, device: u64, image: u64, @ptr mut requirements: [VkMemoryRequirements])
+    @indirect pub fn bind_image_memory(fp: u64, device: u64, image: u64, memory: u64, memory_offset: u64) -> i32
+    @indirect pub fn create_image_view(fp: u64, device: u64, @ptr create_info: [VkImageViewCreateInfo], allocator: u64, mut view: u64) -> i32
+    @indirect pub fn destroy_image_view(fp: u64, device: u64, view: u64, allocator: u64)
+    @indirect pub fn create_sampler(fp: u64, device: u64, @ptr create_info: [VkSamplerCreateInfo], allocator: u64, mut sampler: u64) -> i32
+    @indirect pub fn destroy_sampler(fp: u64, device: u64, sampler: u64, allocator: u64)
+
+    // ---- Shader, pipeline, and cache entry points ---------------------------
+    @indirect pub fn create_shader_module(fp: u64, device: u64, @ptr create_info: [VkShaderModuleCreateInfo], allocator: u64, mut shader_module: u64) -> i32
+    @indirect pub fn destroy_shader_module(fp: u64, device: u64, shader_module: u64, allocator: u64)
+    @indirect pub fn create_pipeline_cache(fp: u64, device: u64, @ptr create_info: [VkPipelineCacheCreateInfo], allocator: u64, mut pipeline_cache: u64) -> i32
+    @indirect pub fn destroy_pipeline_cache(fp: u64, device: u64, pipeline_cache: u64, allocator: u64)
+    @indirect pub fn get_pipeline_cache_data_null(fp: u64, device: u64, pipeline_cache: u64, mut data_size: u64, data: u64) -> i32
+    @indirect pub fn get_pipeline_cache_data_arr(fp: u64, device: u64, pipeline_cache: u64, mut data_size: u64, @ptr mut data: [u8]) -> i32
+    @indirect pub fn create_descriptor_set_layout(fp: u64, device: u64, @ptr create_info: [VkDescriptorSetLayoutCreateInfo], allocator: u64, mut set_layout: u64) -> i32
+    @indirect pub fn destroy_descriptor_set_layout(fp: u64, device: u64, set_layout: u64, allocator: u64)
+    @indirect pub fn create_pipeline_layout(fp: u64, device: u64, @ptr create_info: [VkPipelineLayoutCreateInfo], allocator: u64, mut pipeline_layout: u64) -> i32
+    @indirect pub fn destroy_pipeline_layout(fp: u64, device: u64, pipeline_layout: u64, allocator: u64)
+    @indirect pub fn create_compute_pipelines(fp: u64, device: u64, pipeline_cache: u64, create_info_count: u32, @ptr create_infos: [VkComputePipelineCreateInfo], allocator: u64, @ptr mut pipelines: [u64]) -> i32
+    @indirect pub fn create_graphics_pipelines(fp: u64, device: u64, pipeline_cache: u64, create_info_count: u32, @ptr create_infos: [VkGraphicsPipelineCreateInfo], allocator: u64, @ptr mut pipelines: [u64]) -> i32
+    @indirect pub fn destroy_pipeline(fp: u64, device: u64, pipeline: u64, allocator: u64)
+
+    // ---- Descriptor entry points --------------------------------------------
+    @indirect pub fn create_descriptor_pool(fp: u64, device: u64, @ptr create_info: [VkDescriptorPoolCreateInfo], allocator: u64, mut descriptor_pool: u64) -> i32
+    @indirect pub fn destroy_descriptor_pool(fp: u64, device: u64, descriptor_pool: u64, allocator: u64)
+    @indirect pub fn reset_descriptor_pool(fp: u64, device: u64, descriptor_pool: u64, flags: u32) -> i32
+    @indirect pub fn allocate_descriptor_sets(fp: u64, device: u64, @ptr allocate_info: [VkDescriptorSetAllocateInfo], @ptr mut descriptor_sets: [u64]) -> i32
+    @indirect pub fn update_descriptor_sets(fp: u64, device: u64, descriptor_write_count: u32, @ptr descriptor_writes: [VkWriteDescriptorSet], descriptor_copy_count: u32, descriptor_copies: u64)
+
+    // ---- Command pool and command buffer entry points -----------------------
+    @indirect pub fn create_command_pool(fp: u64, device: u64, @ptr create_info: [VkCommandPoolCreateInfo], allocator: u64, mut command_pool: u64) -> i32
+    @indirect pub fn destroy_command_pool(fp: u64, device: u64, command_pool: u64, allocator: u64)
+    @indirect pub fn allocate_command_buffers(fp: u64, device: u64, @ptr allocate_info: [VkCommandBufferAllocateInfo], @ptr mut command_buffers: [u64]) -> i32
+    @indirect pub fn free_command_buffers(fp: u64, device: u64, command_pool: u64, command_buffer_count: u32, @ptr command_buffers: [u64])
+    @indirect pub fn begin_command_buffer(fp: u64, command_buffer: u64, @ptr begin_info: [VkCommandBufferBeginInfo]) -> i32
+    @indirect pub fn end_command_buffer(fp: u64, command_buffer: u64) -> i32
+    @indirect pub fn reset_command_buffer(fp: u64, command_buffer: u64, flags: u32) -> i32
+
+    // ---- Command recording entry points -------------------------------------
+    @indirect pub fn cmd_pipeline_barrier2(fp: u64, command_buffer: u64, @ptr dependency_info: [VkDependencyInfo])
+    @indirect pub fn cmd_copy_buffer(fp: u64, command_buffer: u64, src_buffer: u64, dst_buffer: u64, region_count: u32, @ptr regions: [VkBufferCopy])
+    @indirect pub fn cmd_fill_buffer(fp: u64, command_buffer: u64, dst_buffer: u64, dst_offset: u64, size: u64, data: u32)
+    @indirect pub fn cmd_copy_buffer_to_image(fp: u64, command_buffer: u64, src_buffer: u64, dst_image: u64, dst_image_layout: u32, region_count: u32, @ptr regions: [VkBufferImageCopy])
+    @indirect pub fn cmd_copy_image_to_buffer(fp: u64, command_buffer: u64, src_image: u64, src_image_layout: u32, dst_buffer: u64, region_count: u32, @ptr regions: [VkBufferImageCopy])
+    @indirect pub fn cmd_copy_image(fp: u64, command_buffer: u64, src_image: u64, src_image_layout: u32, dst_image: u64, dst_image_layout: u32, region_count: u32, @ptr regions: [VkImageCopy])
+    @indirect pub fn cmd_bind_pipeline(fp: u64, command_buffer: u64, pipeline_bind_point: u32, pipeline: u64)
+    @indirect pub fn cmd_bind_descriptor_sets(fp: u64, command_buffer: u64, pipeline_bind_point: u32, pipeline_layout: u64, first_set: u32, descriptor_set_count: u32, @ptr descriptor_sets: [u64], dynamic_offset_count: u32, dynamic_offsets: u64)
+    @indirect pub fn cmd_push_constants(fp: u64, command_buffer: u64, pipeline_layout: u64, stage_flags: u32, offset: u32, size: u32, @ptr values: [u8])
+    @indirect pub fn cmd_dispatch(fp: u64, command_buffer: u64, group_count_x: u32, group_count_y: u32, group_count_z: u32)
+    @indirect pub fn cmd_dispatch_indirect(fp: u64, command_buffer: u64, buffer: u64, offset: u64)
+    @indirect pub fn cmd_begin_rendering(fp: u64, command_buffer: u64, @ptr rendering_info: [VkRenderingInfo])
+    @indirect pub fn cmd_end_rendering(fp: u64, command_buffer: u64)
+    @indirect pub fn cmd_set_viewport(fp: u64, command_buffer: u64, first_viewport: u32, viewport_count: u32, @ptr viewports: [VkViewport])
+    @indirect pub fn cmd_set_scissor(fp: u64, command_buffer: u64, first_scissor: u32, scissor_count: u32, @ptr scissors: [VkRect2D])
+    @indirect pub fn cmd_set_stencil_reference(fp: u64, command_buffer: u64, face_mask: u32, reference: u32)
+    @indirect pub fn cmd_bind_vertex_buffers(fp: u64, command_buffer: u64, first_binding: u32, binding_count: u32, @ptr buffers: [u64], @ptr offsets: [u64])
+    @indirect pub fn cmd_bind_index_buffer(fp: u64, command_buffer: u64, buffer: u64, offset: u64, index_type: u32)
+    @indirect pub fn cmd_draw(fp: u64, command_buffer: u64, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32)
+    @indirect pub fn cmd_draw_indexed(fp: u64, command_buffer: u64, index_count: u32, instance_count: u32, first_index: u32, vertex_offset: i32, first_instance: u32)
+    @indirect pub fn cmd_draw_indirect(fp: u64, command_buffer: u64, buffer: u64, offset: u64, draw_count: u32, stride: u32)
+    @indirect pub fn cmd_draw_indexed_indirect(fp: u64, command_buffer: u64, buffer: u64, offset: u64, draw_count: u32, stride: u32)
+    @indirect pub fn cmd_reset_query_pool(fp: u64, command_buffer: u64, query_pool: u64, first_query: u32, query_count: u32)
+    @indirect pub fn cmd_write_timestamp2(fp: u64, command_buffer: u64, stage: u64, query_pool: u64, query: u32)
+    @indirect pub fn cmd_copy_query_pool_results(fp: u64, command_buffer: u64, query_pool: u64, first_query: u32, query_count: u32, dst_buffer: u64, dst_offset: u64, stride: u64, flags: u32)
+
+    // ---- Synchronization entry points ---------------------------------------
+    @indirect pub fn create_fence(fp: u64, device: u64, @ptr create_info: [VkFenceCreateInfo], allocator: u64, mut fence: u64) -> i32
+    @indirect pub fn destroy_fence(fp: u64, device: u64, fence: u64, allocator: u64)
+    @indirect pub fn reset_fences(fp: u64, device: u64, fence_count: u32, @ptr fences: [u64]) -> i32
+    @indirect pub fn get_fence_status(fp: u64, device: u64, fence: u64) -> i32
+    @indirect pub fn wait_for_fences(fp: u64, device: u64, fence_count: u32, @ptr fences: [u64], wait_all: u32, timeout: u64) -> i32
+    @indirect pub fn create_semaphore(fp: u64, device: u64, @ptr create_info: [VkSemaphoreCreateInfo], allocator: u64, mut semaphore: u64) -> i32
+    @indirect pub fn destroy_semaphore(fp: u64, device: u64, semaphore: u64, allocator: u64)
+
+    // ---- Query pool entry points --------------------------------------------
+    @indirect pub fn create_query_pool(fp: u64, device: u64, @ptr create_info: [VkQueryPoolCreateInfo], allocator: u64, mut query_pool: u64) -> i32
+    @indirect pub fn destroy_query_pool(fp: u64, device: u64, query_pool: u64, allocator: u64)
+
+    // ---- Optional device-level KHR entry points -----------------------------
+    @indirect pub fn create_swapchain_khr(fp: u64, device: u64, @ptr create_info: [VkSwapchainCreateInfoKHR], allocator: u64, mut swapchain: u64) -> i32
+    @indirect pub fn destroy_swapchain_khr(fp: u64, device: u64, swapchain: u64, allocator: u64)
+    @indirect pub fn get_swapchain_images_khr_null(fp: u64, device: u64, swapchain: u64, mut count: u32, images: u64) -> i32
+    @indirect pub fn get_swapchain_images_khr_arr(fp: u64, device: u64, swapchain: u64, mut count: u32, @ptr mut images: [u64]) -> i32
+    @indirect pub fn acquire_next_image_khr(fp: u64, device: u64, swapchain: u64, timeout: u64, semaphore: u64, fence: u64, mut image_index: u32) -> i32
+    @indirect pub fn queue_present_khr(fp: u64, queue: u64, @ptr present_info: [VkPresentInfoKHR]) -> i32
+    @indirect pub fn get_memory_fd_khr(fp: u64, device: u64, @ptr get_fd_info: [VkMemoryGetFdInfoKHR], mut fd: i32) -> i32
+}
+
+/// Loaded Vulkan loader handle, instance handle for fallback lookup, and all entry-point addresses.
+/// Larger than 64 bytes, so it stays move-only.
+priv struct VkApi {
+    priv lib: u64
+    priv instance: u64 = 0u64
+    priv get_instance_proc_addr: u64 = 0u64
+    priv enumerate_instance_extension_properties: u64 = 0u64
+    priv create_instance: u64 = 0u64
+    priv destroy_instance: u64 = 0u64
+    priv enumerate_physical_devices: u64 = 0u64
+    priv get_physical_device_properties: u64 = 0u64
+    priv get_physical_device_properties2: u64 = 0u64
+    priv get_physical_device_format_properties: u64 = 0u64
+    priv get_physical_device_image_format_properties: u64 = 0u64
+    priv get_physical_device_features2: u64 = 0u64
+    priv get_physical_device_memory_properties: u64 = 0u64
+    priv get_physical_device_queue_family_properties: u64 = 0u64
+    priv enumerate_device_extension_properties: u64 = 0u64
+    priv create_device: u64 = 0u64
+    priv get_device_proc_addr: u64 = 0u64
+    priv destroy_device: u64 = 0u64
+    priv get_device_queue: u64 = 0u64
+    priv device_wait_idle: u64 = 0u64
+    priv queue_submit: u64 = 0u64
+    priv queue_wait_idle: u64 = 0u64
+    priv allocate_memory: u64 = 0u64
+    priv free_memory: u64 = 0u64
+    priv map_memory: u64 = 0u64
+    priv unmap_memory: u64 = 0u64
+    priv create_buffer: u64 = 0u64
+    priv destroy_buffer: u64 = 0u64
+    priv get_buffer_memory_requirements: u64 = 0u64
+    priv bind_buffer_memory: u64 = 0u64
+    priv create_image: u64 = 0u64
+    priv destroy_image: u64 = 0u64
+    priv get_image_memory_requirements: u64 = 0u64
+    priv bind_image_memory: u64 = 0u64
+    priv create_image_view: u64 = 0u64
+    priv destroy_image_view: u64 = 0u64
+    priv create_sampler: u64 = 0u64
+    priv destroy_sampler: u64 = 0u64
+    priv create_shader_module: u64 = 0u64
+    priv destroy_shader_module: u64 = 0u64
+    priv create_pipeline_cache: u64 = 0u64
+    priv destroy_pipeline_cache: u64 = 0u64
+    priv get_pipeline_cache_data: u64 = 0u64
+    priv create_descriptor_set_layout: u64 = 0u64
+    priv destroy_descriptor_set_layout: u64 = 0u64
+    priv create_pipeline_layout: u64 = 0u64
+    priv destroy_pipeline_layout: u64 = 0u64
+    priv create_compute_pipelines: u64 = 0u64
+    priv create_graphics_pipelines: u64 = 0u64
+    priv destroy_pipeline: u64 = 0u64
+    priv create_descriptor_pool: u64 = 0u64
+    priv destroy_descriptor_pool: u64 = 0u64
+    priv reset_descriptor_pool: u64 = 0u64
+    priv allocate_descriptor_sets: u64 = 0u64
+    priv update_descriptor_sets: u64 = 0u64
+    priv create_command_pool: u64 = 0u64
+    priv destroy_command_pool: u64 = 0u64
+    priv allocate_command_buffers: u64 = 0u64
+    priv free_command_buffers: u64 = 0u64
+    priv begin_command_buffer: u64 = 0u64
+    priv end_command_buffer: u64 = 0u64
+    priv reset_command_buffer: u64 = 0u64
+    priv cmd_pipeline_barrier2: u64 = 0u64
+    priv cmd_copy_buffer: u64 = 0u64
+    priv cmd_fill_buffer: u64 = 0u64
+    priv cmd_copy_buffer_to_image: u64 = 0u64
+    priv cmd_copy_image_to_buffer: u64 = 0u64
+    priv cmd_copy_image: u64 = 0u64
+    priv cmd_bind_pipeline: u64 = 0u64
+    priv cmd_bind_descriptor_sets: u64 = 0u64
+    priv cmd_push_constants: u64 = 0u64
+    priv cmd_dispatch: u64 = 0u64
+    priv cmd_dispatch_indirect: u64 = 0u64
+    priv cmd_begin_rendering: u64 = 0u64
+    priv cmd_end_rendering: u64 = 0u64
+    priv cmd_set_viewport: u64 = 0u64
+    priv cmd_set_scissor: u64 = 0u64
+    priv cmd_set_stencil_reference: u64 = 0u64
+    priv cmd_bind_vertex_buffers: u64 = 0u64
+    priv cmd_bind_index_buffer: u64 = 0u64
+    priv cmd_draw: u64 = 0u64
+    priv cmd_draw_indexed: u64 = 0u64
+    priv cmd_draw_indirect: u64 = 0u64
+    priv cmd_draw_indexed_indirect: u64 = 0u64
+    priv cmd_reset_query_pool: u64 = 0u64
+    priv cmd_write_timestamp2: u64 = 0u64
+    priv cmd_copy_query_pool_results: u64 = 0u64
+    priv create_fence: u64 = 0u64
+    priv destroy_fence: u64 = 0u64
+    priv reset_fences: u64 = 0u64
+    priv get_fence_status: u64 = 0u64
+    priv wait_for_fences: u64 = 0u64
+    priv create_semaphore: u64 = 0u64
+    priv destroy_semaphore: u64 = 0u64
+    priv create_query_pool: u64 = 0u64
+    priv destroy_query_pool: u64 = 0u64
+    priv destroy_surface_khr: u64 = 0u64
+    priv create_wayland_surface_khr: u64 = 0u64
+    priv create_xcb_surface_khr: u64 = 0u64
+    priv create_win32_surface_khr: u64 = 0u64
+    priv get_physical_device_surface_capabilities_khr: u64 = 0u64
+    priv get_physical_device_surface_support_khr: u64 = 0u64
+    priv get_physical_device_surface_formats_khr: u64 = 0u64
+    priv get_physical_device_surface_present_modes_khr: u64 = 0u64
+    priv create_swapchain_khr: u64 = 0u64
+    priv destroy_swapchain_khr: u64 = 0u64
+    priv get_swapchain_images_khr: u64 = 0u64
+    priv acquire_next_image_khr: u64 = 0u64
+    priv queue_present_khr: u64 = 0u64
+    priv get_memory_fd_khr: u64 = 0u64
+}
+
+priv fn vk_instance_lookup(instance_proc: u64, instance: u64, name: std.ffi.CStr) -> u64 needs { VkSys } {
+    if instance_proc == 0u64 { return 0u64 }
+    VkSys.get_instance_proc_addr(instance_proc, instance, name)
+}
+
+priv fn vk_device_lookup(device_proc: u64, instance_proc: u64, instance: u64, device: u64, name: std.ffi.CStr) -> u64 needs { VkSys } {
+    if device_proc != 0u64 {
+        let fp = VkSys.get_device_proc_addr(device_proc, device, name)
+        if fp != 0u64 { return fp }
+    }
+    vk_instance_lookup(instance_proc, instance, name)
+}
+
+priv fn vk_instance_required_ok(api: VkApi) -> bool {
+    api.get_instance_proc_addr != 0u64 &&
+    api.create_instance != 0u64 &&
+    api.destroy_instance != 0u64 &&
+    api.enumerate_physical_devices != 0u64 &&
+    api.get_physical_device_properties != 0u64 &&
+    api.get_physical_device_properties2 != 0u64 &&
+    api.get_physical_device_format_properties != 0u64 &&
+    api.get_physical_device_image_format_properties != 0u64 &&
+    api.get_physical_device_features2 != 0u64 &&
+    api.get_physical_device_memory_properties != 0u64 &&
+    api.get_physical_device_queue_family_properties != 0u64 &&
+    api.enumerate_device_extension_properties != 0u64 &&
+    api.create_device != 0u64 &&
+    api.get_device_proc_addr != 0u64
+}
+
+priv fn vk_device_required_ok(api: VkApi) -> bool {
+    api.destroy_device != 0u64 &&
+    api.get_device_queue != 0u64 &&
+    api.device_wait_idle != 0u64 &&
+    api.queue_submit != 0u64 &&
+    api.queue_wait_idle != 0u64 &&
+    api.allocate_memory != 0u64 &&
+    api.free_memory != 0u64 &&
+    api.map_memory != 0u64 &&
+    api.unmap_memory != 0u64 &&
+    api.create_buffer != 0u64 &&
+    api.destroy_buffer != 0u64 &&
+    api.get_buffer_memory_requirements != 0u64 &&
+    api.bind_buffer_memory != 0u64 &&
+    api.create_image != 0u64 &&
+    api.destroy_image != 0u64 &&
+    api.get_image_memory_requirements != 0u64 &&
+    api.bind_image_memory != 0u64 &&
+    api.create_image_view != 0u64 &&
+    api.destroy_image_view != 0u64 &&
+    api.create_sampler != 0u64 &&
+    api.destroy_sampler != 0u64 &&
+    api.create_shader_module != 0u64 &&
+    api.destroy_shader_module != 0u64 &&
+    api.create_pipeline_cache != 0u64 &&
+    api.destroy_pipeline_cache != 0u64 &&
+    api.get_pipeline_cache_data != 0u64 &&
+    api.create_descriptor_set_layout != 0u64 &&
+    api.destroy_descriptor_set_layout != 0u64 &&
+    api.create_pipeline_layout != 0u64 &&
+    api.destroy_pipeline_layout != 0u64 &&
+    api.create_compute_pipelines != 0u64 &&
+    api.create_graphics_pipelines != 0u64 &&
+    api.destroy_pipeline != 0u64 &&
+    api.create_descriptor_pool != 0u64 &&
+    api.destroy_descriptor_pool != 0u64 &&
+    api.reset_descriptor_pool != 0u64 &&
+    api.allocate_descriptor_sets != 0u64 &&
+    api.update_descriptor_sets != 0u64 &&
+    api.create_command_pool != 0u64 &&
+    api.destroy_command_pool != 0u64 &&
+    api.allocate_command_buffers != 0u64 &&
+    api.free_command_buffers != 0u64 &&
+    api.begin_command_buffer != 0u64 &&
+    api.end_command_buffer != 0u64 &&
+    api.reset_command_buffer != 0u64 &&
+    api.cmd_pipeline_barrier2 != 0u64 &&
+    api.cmd_copy_buffer != 0u64 &&
+    api.cmd_fill_buffer != 0u64 &&
+    api.cmd_copy_buffer_to_image != 0u64 &&
+    api.cmd_copy_image_to_buffer != 0u64 &&
+    api.cmd_copy_image != 0u64 &&
+    api.cmd_bind_pipeline != 0u64 &&
+    api.cmd_bind_descriptor_sets != 0u64 &&
+    api.cmd_push_constants != 0u64 &&
+    api.cmd_dispatch != 0u64 &&
+    api.cmd_dispatch_indirect != 0u64 &&
+    api.cmd_begin_rendering != 0u64 &&
+    api.cmd_end_rendering != 0u64 &&
+    api.cmd_set_viewport != 0u64 &&
+    api.cmd_set_scissor != 0u64 &&
+    api.cmd_set_stencil_reference != 0u64 &&
+    api.cmd_bind_vertex_buffers != 0u64 &&
+    api.cmd_bind_index_buffer != 0u64 &&
+    api.cmd_draw != 0u64 &&
+    api.cmd_draw_indexed != 0u64 &&
+    api.cmd_draw_indirect != 0u64 &&
+    api.cmd_draw_indexed_indirect != 0u64 &&
+    api.cmd_reset_query_pool != 0u64 &&
+    api.cmd_write_timestamp2 != 0u64 &&
+    api.cmd_copy_query_pool_results != 0u64 &&
+    api.create_fence != 0u64 &&
+    api.destroy_fence != 0u64 &&
+    api.reset_fences != 0u64 &&
+    api.get_fence_status != 0u64 &&
+    api.wait_for_fences != 0u64 &&
+    api.create_semaphore != 0u64 &&
+    api.destroy_semaphore != 0u64 &&
+    api.create_query_pool != 0u64 &&
+    api.destroy_query_pool != 0u64
+}
+
+/// Opens the system Vulkan loader on Linux or Windows and resolves the two global entry points
+/// needed to create an instance. Returns .None on every other OS or when the loader is absent.
+priv fn vk_open_loader() -> Option<VkApi> needs { VkSys } {
+    if std.os.target() is .Linux {
+        let lib = VkSys.dlopen(c"libvulkan.so.1", 2i32)
+        if lib == 0u64 { return .None }
+        let get_instance_proc_addr = VkSys.dlsym(lib, c"vkGetInstanceProcAddr")
+        let create_instance = VkSys.dlsym(lib, c"vkCreateInstance")
+        if get_instance_proc_addr == 0u64 || create_instance == 0u64 {
+            let _ = VkSys.dlclose(lib)
+            return .None
+        }
+        let api = VkApi { lib: lib }
+        api.get_instance_proc_addr = get_instance_proc_addr
+        api.enumerate_instance_extension_properties = VkSys.get_instance_proc_addr(
+            get_instance_proc_addr, 0u64, c"vkEnumerateInstanceExtensionProperties",
+        )
+        api.create_instance = create_instance
+        return .Some(api)
+    } else if std.os.target() is .Windows {
+        let lib = VkSys.load_library_ex_a(c"vulkan-1.dll", 0u64, 0x800u32)
+        if lib == 0u64 { return .None }
+        let get_instance_proc_addr = VkSys.get_proc_address(lib, c"vkGetInstanceProcAddr")
+        let create_instance = VkSys.get_proc_address(lib, c"vkCreateInstance")
+        if get_instance_proc_addr == 0u64 || create_instance == 0u64 {
+            let _ = VkSys.free_library(lib)
+            return .None
+        }
+        let api = VkApi { lib: lib }
+        api.get_instance_proc_addr = get_instance_proc_addr
+        api.enumerate_instance_extension_properties = VkSys.get_instance_proc_addr(
+            get_instance_proc_addr, 0u64, c"vkEnumerateInstanceExtensionProperties",
+        )
+        api.create_instance = create_instance
+        return .Some(api)
+    } else {
+        return .None
+    }
+}
+
+/// Resolves every global and instance entry point through vkGetInstanceProcAddr, keeping optional
+/// instance KHR pointers at 0 when absent. Returns false when a required core 1.3 entry point is 0.
+priv fn vk_load_instance_fns(mut api: VkApi, instance: u64) -> bool needs { VkSys } {
+    api.instance = instance
+    let instance_proc = api.get_instance_proc_addr
+    let create_instance = vk_instance_lookup(instance_proc, instance, c"vkCreateInstance")
+    if create_instance != 0u64 { api.create_instance = create_instance }
+    api.destroy_instance = vk_instance_lookup(instance_proc, instance, c"vkDestroyInstance")
+    api.enumerate_physical_devices = vk_instance_lookup(instance_proc, instance, c"vkEnumeratePhysicalDevices")
+    api.get_physical_device_properties = vk_instance_lookup(instance_proc, instance, c"vkGetPhysicalDeviceProperties")
+    api.get_physical_device_properties2 = vk_instance_lookup(instance_proc, instance, c"vkGetPhysicalDeviceProperties2")
+    api.get_physical_device_format_properties = vk_instance_lookup(instance_proc, instance, c"vkGetPhysicalDeviceFormatProperties")
+    api.get_physical_device_image_format_properties = vk_instance_lookup(instance_proc, instance, c"vkGetPhysicalDeviceImageFormatProperties")
+    api.get_physical_device_features2 = vk_instance_lookup(instance_proc, instance, c"vkGetPhysicalDeviceFeatures2")
+    api.get_physical_device_memory_properties = vk_instance_lookup(instance_proc, instance, c"vkGetPhysicalDeviceMemoryProperties")
+    api.get_physical_device_queue_family_properties = vk_instance_lookup(instance_proc, instance, c"vkGetPhysicalDeviceQueueFamilyProperties")
+    api.enumerate_device_extension_properties = vk_instance_lookup(instance_proc, instance, c"vkEnumerateDeviceExtensionProperties")
+    api.create_device = vk_instance_lookup(instance_proc, instance, c"vkCreateDevice")
+    api.get_device_proc_addr = vk_instance_lookup(instance_proc, instance, c"vkGetDeviceProcAddr")
+    api.destroy_surface_khr = vk_instance_lookup(instance_proc, instance, c"vkDestroySurfaceKHR")
+    api.create_wayland_surface_khr = vk_instance_lookup(instance_proc, instance, c"vkCreateWaylandSurfaceKHR")
+    api.create_xcb_surface_khr = vk_instance_lookup(instance_proc, instance, c"vkCreateXcbSurfaceKHR")
+    api.create_win32_surface_khr = vk_instance_lookup(instance_proc, instance, c"vkCreateWin32SurfaceKHR")
+    api.get_physical_device_surface_capabilities_khr = vk_instance_lookup(instance_proc, instance, c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+    api.get_physical_device_surface_support_khr = vk_instance_lookup(instance_proc, instance, c"vkGetPhysicalDeviceSurfaceSupportKHR")
+    api.get_physical_device_surface_formats_khr = vk_instance_lookup(instance_proc, instance, c"vkGetPhysicalDeviceSurfaceFormatsKHR")
+    api.get_physical_device_surface_present_modes_khr = vk_instance_lookup(instance_proc, instance, c"vkGetPhysicalDeviceSurfacePresentModesKHR")
+    vk_instance_required_ok(api)
+}
+
+/// Resolves every device and queue entry point through vkGetDeviceProcAddr, falling back to
+/// vkGetInstanceProcAddr when needed. Optional device KHR pointers stay 0 when absent. Returns
+/// false when a required core 1.3 entry point is 0.
+priv fn vk_load_device_fns(mut api: VkApi, device: u64) -> bool needs { VkSys } {
+    let device_proc = api.get_device_proc_addr
+    let instance_proc = api.get_instance_proc_addr
+    let instance = api.instance
+    api.destroy_device = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyDevice")
+    api.get_device_queue = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkGetDeviceQueue")
+    api.device_wait_idle = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDeviceWaitIdle")
+    api.queue_submit = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkQueueSubmit")
+    api.queue_wait_idle = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkQueueWaitIdle")
+    api.allocate_memory = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkAllocateMemory")
+    api.free_memory = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkFreeMemory")
+    api.map_memory = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkMapMemory")
+    api.unmap_memory = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkUnmapMemory")
+    api.create_buffer = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateBuffer")
+    api.destroy_buffer = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyBuffer")
+    api.get_buffer_memory_requirements = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkGetBufferMemoryRequirements")
+    api.bind_buffer_memory = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkBindBufferMemory")
+    api.create_image = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateImage")
+    api.destroy_image = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyImage")
+    api.get_image_memory_requirements = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkGetImageMemoryRequirements")
+    api.bind_image_memory = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkBindImageMemory")
+    api.create_image_view = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateImageView")
+    api.destroy_image_view = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyImageView")
+    api.create_sampler = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateSampler")
+    api.destroy_sampler = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroySampler")
+    api.create_shader_module = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateShaderModule")
+    api.destroy_shader_module = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyShaderModule")
+    api.create_pipeline_cache = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreatePipelineCache")
+    api.destroy_pipeline_cache = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyPipelineCache")
+    api.get_pipeline_cache_data = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkGetPipelineCacheData")
+    api.create_descriptor_set_layout = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateDescriptorSetLayout")
+    api.destroy_descriptor_set_layout = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyDescriptorSetLayout")
+    api.create_pipeline_layout = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreatePipelineLayout")
+    api.destroy_pipeline_layout = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyPipelineLayout")
+    api.create_compute_pipelines = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateComputePipelines")
+    api.create_graphics_pipelines = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateGraphicsPipelines")
+    api.destroy_pipeline = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyPipeline")
+    api.create_descriptor_pool = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateDescriptorPool")
+    api.destroy_descriptor_pool = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyDescriptorPool")
+    api.reset_descriptor_pool = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkResetDescriptorPool")
+    api.allocate_descriptor_sets = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkAllocateDescriptorSets")
+    api.update_descriptor_sets = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkUpdateDescriptorSets")
+    api.create_command_pool = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateCommandPool")
+    api.destroy_command_pool = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyCommandPool")
+    api.allocate_command_buffers = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkAllocateCommandBuffers")
+    api.free_command_buffers = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkFreeCommandBuffers")
+    api.begin_command_buffer = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkBeginCommandBuffer")
+    api.end_command_buffer = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkEndCommandBuffer")
+    api.reset_command_buffer = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkResetCommandBuffer")
+    api.cmd_pipeline_barrier2 = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdPipelineBarrier2")
+    api.cmd_copy_buffer = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdCopyBuffer")
+    api.cmd_fill_buffer = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdFillBuffer")
+    api.cmd_copy_buffer_to_image = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdCopyBufferToImage")
+    api.cmd_copy_image_to_buffer = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdCopyImageToBuffer")
+    api.cmd_copy_image = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdCopyImage")
+    api.cmd_bind_pipeline = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdBindPipeline")
+    api.cmd_bind_descriptor_sets = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdBindDescriptorSets")
+    api.cmd_push_constants = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdPushConstants")
+    api.cmd_dispatch = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdDispatch")
+    api.cmd_dispatch_indirect = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdDispatchIndirect")
+    api.cmd_begin_rendering = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdBeginRendering")
+    api.cmd_end_rendering = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdEndRendering")
+    api.cmd_set_viewport = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdSetViewport")
+    api.cmd_set_scissor = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdSetScissor")
+    api.cmd_set_stencil_reference = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdSetStencilReference")
+    api.cmd_bind_vertex_buffers = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdBindVertexBuffers")
+    api.cmd_bind_index_buffer = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdBindIndexBuffer")
+    api.cmd_draw = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdDraw")
+    api.cmd_draw_indexed = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdDrawIndexed")
+    api.cmd_draw_indirect = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdDrawIndirect")
+    api.cmd_draw_indexed_indirect = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdDrawIndexedIndirect")
+    api.cmd_reset_query_pool = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdResetQueryPool")
+    api.cmd_write_timestamp2 = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdWriteTimestamp2")
+    api.cmd_copy_query_pool_results = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCmdCopyQueryPoolResults")
+    api.create_fence = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateFence")
+    api.destroy_fence = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyFence")
+    api.reset_fences = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkResetFences")
+    api.get_fence_status = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkGetFenceStatus")
+    api.wait_for_fences = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkWaitForFences")
+    api.create_semaphore = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateSemaphore")
+    api.destroy_semaphore = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroySemaphore")
+    api.create_query_pool = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateQueryPool")
+    api.destroy_query_pool = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroyQueryPool")
+    api.create_swapchain_khr = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkCreateSwapchainKHR")
+    api.destroy_swapchain_khr = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkDestroySwapchainKHR")
+    api.get_swapchain_images_khr = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkGetSwapchainImagesKHR")
+    api.acquire_next_image_khr = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkAcquireNextImageKHR")
+    api.queue_present_khr = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkQueuePresentKHR")
+    api.get_memory_fd_khr = vk_device_lookup(device_proc, instance_proc, instance, device, c"vkGetMemoryFdKHR")
+    vk_device_required_ok(api)
+}
+
+/// Releases the loader library handle on the OS that opened it.
+priv fn vk_close_loader(lib: u64) needs { VkSys } {
+    if std.os.target() is .Linux {
+        let _ = VkSys.dlclose(lib)
+    } else if std.os.target() is .Windows {
+        let _ = VkSys.free_library(lib)
+    }
+}

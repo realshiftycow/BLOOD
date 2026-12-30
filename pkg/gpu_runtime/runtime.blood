@@ -1,0 +1,880 @@
+/// Unified provider bundles and platform selection for `gpu_runtime`.
+///
+/// - `provide { gpu_runtime.Metal }` wires the pure-Blood Metal backend on macOS/Darwin with no
+///   `std.Unsafe` required.
+/// - `provide { std.Unsafe } { provide { gpu_runtime.Vulkan } { ... } }` wires the runtime-loaded
+///   Vulkan 1.3 backend on Linux (`libvulkan.so.1`) and Windows (`vulkan-1.dll`).
+/// - `provide { std.Unsafe } { provide { gpu_runtime.Native } { ... } }` selects Metal on
+///   macOS/Darwin and Vulkan 1.3 on Linux and Windows.
+namespace gpu_runtime
+
+// Completed submissions retain exact GPU timings for this many recent fences.
+priv const FENCE_HISTORY: u64 = 64u64
+
+@derive(Copy)
+priv struct VertexInputs {
+    priv count: u64 = 0u64
+    priv strides: [u32; 6] = [0u32; 6]
+    priv per_instance: [bool; 6] = [false; 6]
+}
+
+priv fn vertex_inputs(layouts: [gpu.VertexBufferLayout]) -> VertexInputs {
+    let inputs = VertexInputs { count: layouts.len() }
+    for i in 0..layouts.len() {
+        inputs.strides[i] = layouts[i].stride
+        inputs.per_instance[i] = layouts[i].step_mode is .Instance
+    }
+    inputs
+}
+
+// Unknown ranges (indirect draws and indexed vertex fetches) still require a bound slot.
+priv fn check_vertex_inputs(
+    inputs: VertexInputs, valid: [bool], sizes: [u64],
+    first_vertex: u32, vertices: u32, first_instance: u32, instances: u32,
+) fails { gpu.Error } {
+    let vertex_end = first_vertex.to_u64() + vertices.to_u64()
+    let instance_end = first_instance.to_u64() + instances.to_u64()
+    for i in 0..inputs.count {
+        if !valid[i] { fail .InvalidUsage }
+        let end = if inputs.per_instance[i] { instance_end } else { vertex_end }
+        if end > sizes[i] / inputs.strides[i].to_u64() { fail .OutOfBounds }
+    }
+}
+
+/// Bundles the pure-Blood Metal backend with the Metal/Objective-C runtime layers.
+///
+/// Metal uses direct Objective-C message sends and needs no `std.Unsafe`.
+pub bundle Metal = {
+    MetalLayer,
+    MetalSys,
+    objc.Runtime,
+    objc.DarwinAutoreleasePool,
+    objc.BlockSys,
+    objc.DarwinBlockRuntime,
+}
+
+/// Bundles the Vulkan 1.3 loader/dispatch extern service with `VulkanLayer`.
+///
+/// Because `VkSys` calls runtime-loaded Vulkan entry points through `@indirect`, program roots
+/// wrap this provider in an outer `provide { std.Unsafe } { ... }`.
+pub bundle Vulkan = {
+    VkSys,
+    VulkanLayer,
+}
+
+/// Selects Metal on macOS and Vulkan 1.3 on Linux and Windows through `NativeLayer`.
+///
+/// Because `VkSys` calls runtime-loaded Vulkan entry points through `@indirect`, program roots
+/// wrap this provider in an outer `provide { std.Unsafe } { ... }`.
+pub bundle Native = {
+    NativeLayer,
+    MetalSys,
+    objc.Runtime,
+    objc.DarwinAutoreleasePool,
+    objc.BlockSys,
+    objc.DarwinBlockRuntime,
+    VkSys,
+}
+
+pub layer NativeLayer(): gpu.Gpu, gpu.Swapchain, gpu.Interop, VulkanInterop, gpu.RayTracing needs { MetalSys, objc.AutoreleasePool, objc.BlockRuntime, VkSys } {
+    let issuer: gpu.Issuer = gpu.Issuer.mint()
+    let mtl_store: Shared<Mutex<MetalState>> = mtl_store_new(issuer)
+    defer mtl_store_shutdown(mtl_store)
+    let vk_store: Shared<Mutex<VulkanState>> = vk_store_new(issuer)
+    defer vk_store_shutdown(vk_store)
+
+    fn device_gen() -> u64 {
+        if std.os.target() is .MacOs {
+            mtl_op_device_gen(mtl_store, issuer)
+        } else {
+            vk_op_device_gen(vk_store, issuer)
+        }
+    }
+
+    fn capabilities() -> gpu.DeviceCapabilities {
+        if std.os.target() is .MacOs {
+            mtl_op_capabilities(mtl_store, issuer)
+        } else {
+            vk_op_capabilities(vk_store, issuer)
+        }
+    }
+
+    fn create_buffer(desc: gpu.BufferDesc) -> gpu.Buffer fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_create_buffer(mtl_store, issuer, desc)?
+        } else {
+            vk_op_create_buffer(vk_store, issuer, desc)?
+        }
+    }
+
+    fn destroy_buffer(move b: gpu.Buffer) {
+        if std.os.target() is .MacOs {
+            mtl_op_destroy_buffer(mtl_store, issuer, move b)
+        } else {
+            vk_op_destroy_buffer(vk_store, issuer, move b)
+        }
+    }
+
+    fn write_buffer(mut b: gpu.Buffer, offset: u64, bytes: [u8]) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_write_buffer(mtl_store, issuer, mut b, offset, bytes)?
+        } else {
+            vk_op_write_buffer(vk_store, issuer, mut b, offset, bytes)?
+        }
+    }
+
+    fn read_buffer(b: gpu.Buffer, offset: u64, mut dst: [u8]) -> u64 fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_read_buffer(mtl_store, issuer, b, offset, mut dst)?
+        } else {
+            vk_op_read_buffer(vk_store, issuer, b, offset, mut dst)?
+        }
+    }
+
+    fn create_exportable_texture(desc: gpu.TextureDesc) -> gpu.Texture fails { gpu.Error } {
+        if std.os.target() is .MacOs { fail .Unsupported }
+        vk_op_create_texture(vk_store, issuer, desc, true)?
+    }
+
+    fn create_texture(desc: gpu.TextureDesc) -> gpu.Texture fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_create_texture(mtl_store, issuer, desc)?
+        } else {
+            vk_op_create_texture(vk_store, issuer, desc)?
+        }
+    }
+
+    fn destroy_texture(move t: gpu.Texture) {
+        if std.os.target() is .MacOs {
+            mtl_op_destroy_texture(mtl_store, issuer, move t)
+        } else {
+            vk_op_destroy_texture(vk_store, issuer, move t)
+        }
+    }
+
+    fn compile_shader(format: gpu.ShaderFormat, bytes: [u8]) -> gpu.Shader fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_compile_shader(mtl_store, issuer, gpu.ShaderDesc { format }, bytes)?
+        } else {
+            vk_op_compile_shader(vk_store, issuer, gpu.ShaderDesc { format }, bytes)?
+        }
+    }
+
+    fn compile_shader_with(desc: gpu.ShaderDesc, bytes: [u8]) -> gpu.Shader fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_compile_shader(mtl_store, issuer, desc, bytes)?
+        } else {
+            vk_op_compile_shader(vk_store, issuer, desc, bytes)?
+        }
+    }
+
+    fn last_error_detail() -> Option<str> {
+        if std.os.target() is .MacOs {
+            mtl_store.with_mutex { mut st => st.last_error_detail.clone() }
+        } else {
+            vk_store.with_mutex { mut st => st.last_error_detail.clone() }
+        }
+    }
+
+    fn format_features(format: gpu.TextureFormat) -> gpu.FormatFeatures {
+        if std.os.target() is .MacOs {
+            mtl_op_format_features(mtl_store, format)
+        } else {
+            vk_op_format_features(vk_store, format)
+        }
+    }
+
+    fn destroy_shader(move s: gpu.Shader) {
+        if std.os.target() is .MacOs {
+            mtl_op_destroy_shader(mtl_store, issuer, move s)
+        } else {
+            vk_op_destroy_shader(vk_store, issuer, move s)
+        }
+    }
+
+    fn create_compute_pipeline(shader: gpu.Shader, entry: str) -> gpu.ComputePipeline fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_create_compute_pipeline(mtl_store, issuer, shader, entry)?
+        } else {
+            vk_op_create_compute_pipeline(vk_store, issuer, shader, entry)?
+        }
+    }
+
+    fn create_compute_pipeline_with(shader: gpu.Shader, entry: str, desc: gpu.ComputePipelineDesc) -> gpu.ComputePipeline fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_create_compute_pipeline_with(mtl_store, issuer, shader, entry, desc)?
+        } else {
+            vk_op_create_compute_pipeline_with(vk_store, issuer, shader, entry, desc)?
+        }
+    }
+
+    fn destroy_compute_pipeline(move p: gpu.ComputePipeline) {
+        if std.os.target() is .MacOs {
+            mtl_op_destroy_compute_pipeline(mtl_store, issuer, move p)
+        } else {
+            vk_op_destroy_compute_pipeline(vk_store, issuer, move p)
+        }
+    }
+
+    fn create_render_pipeline(shader: gpu.Shader, vs_entry: str, fs_entry: str, desc: gpu.RenderPipelineDesc) -> gpu.Pipeline fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_create_render_pipeline(mtl_store, issuer, shader, vs_entry, fs_entry, desc)?
+        } else {
+            vk_op_create_render_pipeline(vk_store, issuer, shader, vs_entry, fs_entry, desc)?
+        }
+    }
+
+    fn create_graphics_pipeline(
+        vs_shader: gpu.Shader, vs_entry: str, fs_shader: gpu.Shader, fs_entry: str,
+        color_targets: [gpu.ColorTargetState], vertex_buffers: [gpu.VertexBufferLayout],
+        vertex_attrs: [gpu.VertexAttribute], desc: gpu.GraphicsPipelineDesc,
+    ) -> gpu.Pipeline fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_create_graphics_pipeline(mtl_store, issuer, vs_shader, vs_entry, fs_shader, fs_entry, color_targets, vertex_buffers, vertex_attrs, desc)?
+        } else {
+            vk_op_create_graphics_pipeline(vk_store, issuer, vs_shader, vs_entry, fs_shader, fs_entry, color_targets, vertex_buffers, vertex_attrs, desc)?
+        }
+    }
+
+    fn destroy_render_pipeline(move p: gpu.Pipeline) {
+        if std.os.target() is .MacOs {
+            mtl_op_destroy_render_pipeline(mtl_store, issuer, move p)
+        } else {
+            vk_op_destroy_render_pipeline(vk_store, issuer, move p)
+        }
+    }
+
+    fn create_sampler(desc: gpu.SamplerDesc) -> gpu.Sampler fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_create_sampler(mtl_store, issuer, desc)?
+        } else {
+            vk_op_create_sampler(vk_store, issuer, desc)?
+        }
+    }
+
+    fn destroy_sampler(move s: gpu.Sampler) {
+        if std.os.target() is .MacOs {
+            mtl_op_destroy_sampler(mtl_store, issuer, move s)
+        } else {
+            vk_op_destroy_sampler(vk_store, issuer, move s)
+        }
+    }
+
+    fn begin_bind_group() -> gpu.BindGroupBuilder fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_begin_bind_group(mtl_store, issuer)?
+        } else {
+            vk_op_begin_bind_group(vk_store, issuer)?
+        }
+    }
+
+    fn bind_buffer(mut bg: gpu.BindGroupBuilder, binding: u32, b: gpu.Buffer, offset: u64, size: u64) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_bind_buffer(mtl_store, issuer, mut bg, binding, b, offset, size)?
+        } else {
+            vk_op_bind_buffer(vk_store, issuer, mut bg, binding, b, offset, size)?
+        }
+    }
+
+    fn bind_buffer_dynamic(mut bg: gpu.BindGroupBuilder, binding: u32, b: gpu.Buffer, offset: u64, size: u64) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_bind_buffer_dynamic(mtl_store, issuer, mut bg, binding, b, offset, size)?
+        } else {
+            vk_op_bind_buffer_dynamic(vk_store, issuer, mut bg, binding, b, offset, size)?
+        }
+    }
+
+    fn bind_texture(mut bg: gpu.BindGroupBuilder, binding: u32, t: gpu.Texture) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_bind_texture(mtl_store, issuer, mut bg, binding, t)?
+        } else {
+            vk_op_bind_texture(vk_store, issuer, mut bg, binding, t)?
+        }
+    }
+
+    fn bind_storage_texture(mut bg: gpu.BindGroupBuilder, binding: u32, t: gpu.Texture, access: gpu.StorageAccess) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_bind_storage_texture(mtl_store, issuer, mut bg, binding, t, access)?
+        } else {
+            vk_op_bind_storage_texture(vk_store, issuer, mut bg, binding, t, access)?
+        }
+    }
+
+    fn bind_sampler(mut bg: gpu.BindGroupBuilder, binding: u32, s: gpu.Sampler) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_bind_sampler(mtl_store, issuer, mut bg, binding, s)?
+        } else {
+            vk_op_bind_sampler(vk_store, issuer, mut bg, binding, s)?
+        }
+    }
+
+    fn build_bind_group(move bg: gpu.BindGroupBuilder) -> gpu.BindGroup fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_build_bind_group(mtl_store, issuer, move bg)?
+        } else {
+            vk_op_build_bind_group(vk_store, issuer, move bg)?
+        }
+    }
+
+    fn discard_bind_group(move bg: gpu.BindGroupBuilder) {
+        if std.os.target() is .MacOs {
+            mtl_op_discard_bind_group(mtl_store, issuer, move bg)
+        } else {
+            vk_op_discard_bind_group(vk_store, issuer, move bg)
+        }
+    }
+
+    fn destroy_bind_group(move g: gpu.BindGroup) {
+        if std.os.target() is .MacOs {
+            mtl_op_destroy_bind_group(mtl_store, issuer, move g)
+        } else {
+            vk_op_destroy_bind_group(vk_store, issuer, move g)
+        }
+    }
+
+    fn begin_encoder() -> gpu.Encoder fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_begin_encoder(mtl_store, issuer)?
+        } else {
+            vk_op_begin_encoder(vk_store, issuer)?
+        }
+    }
+
+    fn copy_buffer(mut e: gpu.Encoder, src: gpu.Buffer, src_off: u64, dst: gpu.Buffer, dst_off: u64, len: u64) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_copy_buffer(mtl_store, issuer, mut e, src, src_off, dst, dst_off, len)?
+        } else {
+            vk_op_copy_buffer(vk_store, issuer, mut e, src, src_off, dst, dst_off, len)?
+        }
+    }
+
+    fn fill_buffer(mut e: gpu.Encoder, dst: gpu.Buffer, offset: u64, size: u64, word: u32) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_fill_buffer(mtl_store, issuer, mut e, dst, offset, size, word)?
+        } else {
+            vk_op_fill_buffer(vk_store, issuer, mut e, dst, offset, size, word)?
+        }
+    }
+
+    fn copy_buf_to_tex(mut e: gpu.Encoder, src: gpu.Buffer, src_off: u64, layout: gpu.RowLayout, dst: gpu.Texture) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_copy_buf_to_tex(mtl_store, issuer, mut e, src, src_off, layout, dst)?
+        } else {
+            vk_op_copy_buf_to_tex(vk_store, issuer, mut e, src, src_off, layout, dst)?
+        }
+    }
+
+    fn copy_tex_to_buf(mut e: gpu.Encoder, src: gpu.Texture, dst: gpu.Buffer, dst_off: u64, layout: gpu.RowLayout) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_copy_tex_to_buf(mtl_store, issuer, mut e, src, dst, dst_off, layout)?
+        } else {
+            vk_op_copy_tex_to_buf(vk_store, issuer, mut e, src, dst, dst_off, layout)?
+        }
+    }
+
+    fn copy_texture(mut e: gpu.Encoder, src: gpu.Texture, dst: gpu.Texture) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_copy_texture(mtl_store, issuer, mut e, src, dst)?
+        } else {
+            vk_op_copy_texture(vk_store, issuer, mut e, src, dst)?
+        }
+    }
+
+    fn barrier(mut e: gpu.Encoder, scope: gpu.BarrierScope) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_barrier(mtl_store, issuer, mut e, scope)?
+        } else {
+            vk_op_barrier(vk_store, issuer, mut e, scope)?
+        }
+    }
+
+    fn finish(move e: gpu.Encoder) -> gpu.CommandBuffer fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_finish(mtl_store, issuer, move e)?
+        } else {
+            vk_op_finish(vk_store, issuer, move e)?
+        }
+    }
+
+    fn discard_encoder(move e: gpu.Encoder) {
+        if std.os.target() is .MacOs {
+            mtl_op_discard_encoder(mtl_store, issuer, move e)
+        } else {
+            vk_op_discard_encoder(vk_store, issuer, move e)
+        }
+    }
+
+    fn discard_commands(move cmd: gpu.CommandBuffer) {
+        if std.os.target() is .MacOs {
+            mtl_op_discard_commands(mtl_store, issuer, move cmd)
+        } else {
+            vk_op_discard_commands(vk_store, issuer, move cmd)
+        }
+    }
+
+    fn begin_compute(move e: gpu.Encoder) -> gpu.ComputePass fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_begin_compute(mtl_store, issuer, move e)?
+        } else {
+            vk_op_begin_compute(vk_store, issuer, move e)?
+        }
+    }
+
+    fn set_compute_pipeline(mut p: gpu.ComputePass, pipe: gpu.ComputePipeline) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_compute_pipeline(mtl_store, issuer, mut p, pipe)?
+        } else {
+            vk_op_set_compute_pipeline(vk_store, issuer, mut p, pipe)?
+        }
+    }
+
+    fn set_compute_bind_group(mut p: gpu.ComputePass, index: u32, group: gpu.BindGroup) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_compute_bind_group(mtl_store, issuer, mut p, index, group)?
+        } else {
+            vk_op_set_compute_bind_group(vk_store, issuer, mut p, index, group)?
+        }
+    }
+
+    fn set_compute_bind_group_dynamic(mut p: gpu.ComputePass, index: u32, group: gpu.BindGroup, dynamic_offsets: [u32]) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_compute_bind_group_dynamic(mtl_store, issuer, mut p, index, group, dynamic_offsets)?
+        } else {
+            vk_op_set_compute_bind_group_dynamic(vk_store, issuer, mut p, index, group, dynamic_offsets)?
+        }
+    }
+
+    fn set_compute_push_constants(mut p: gpu.ComputePass, offset: u32, data: [u8]) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_compute_push_constants(mtl_store, issuer, mut p, offset, data)?
+        } else {
+            vk_op_set_compute_push_constants(vk_store, issuer, mut p, offset, data)?
+        }
+    }
+
+    fn dispatch(mut p: gpu.ComputePass, x: u32, y: u32, z: u32) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_dispatch(mtl_store, issuer, mut p, x, y, z)?
+        } else {
+            vk_op_dispatch(vk_store, issuer, mut p, x, y, z)?
+        }
+    }
+
+    fn dispatch_indirect(mut p: gpu.ComputePass, indirect: gpu.Buffer, offset: u64) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_dispatch_indirect(mtl_store, issuer, mut p, indirect, offset)?
+        } else {
+            vk_op_dispatch_indirect(vk_store, issuer, mut p, indirect, offset)?
+        }
+    }
+
+    fn compute_barrier(mut p: gpu.ComputePass, scope: gpu.BarrierScope) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_compute_barrier(mtl_store, issuer, mut p, scope)?
+        } else {
+            vk_op_compute_barrier(vk_store, issuer, mut p, scope)?
+        }
+    }
+
+    fn end_compute(move p: gpu.ComputePass) -> gpu.Encoder fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_end_compute(mtl_store, issuer, move p)?
+        } else {
+            vk_op_end_compute(vk_store, issuer, move p)?
+        }
+    }
+
+    fn create_query_set(kind: gpu.QueryType, count: u32) -> gpu.QuerySet fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_create_query_set(mtl_store, issuer, kind, count)?
+        } else {
+            vk_op_create_query_set(vk_store, issuer, kind, count)?
+        }
+    }
+
+    fn destroy_query_set(move q: gpu.QuerySet) {
+        if std.os.target() is .MacOs {
+            mtl_op_destroy_query_set(mtl_store, issuer, move q)
+        } else {
+            vk_op_destroy_query_set(vk_store, issuer, move q)
+        }
+    }
+
+    fn write_timestamp(mut e: gpu.Encoder, q: gpu.QuerySet, index: u32) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_write_timestamp(mtl_store, issuer, mut e, q, index)?
+        } else {
+            vk_op_write_timestamp(vk_store, issuer, mut e, q, index)?
+        }
+    }
+
+    fn resolve_query_set(mut e: gpu.Encoder, q: gpu.QuerySet, first: u32, count: u32, dst: gpu.Buffer, dst_offset: u64) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_resolve_query_set(mtl_store, issuer, mut e, q, first, count, dst, dst_offset)?
+        } else {
+            vk_op_resolve_query_set(vk_store, issuer, mut e, q, first, count, dst, dst_offset)?
+        }
+    }
+
+    fn begin_render(move e: gpu.Encoder, target: gpu.Texture, load: gpu.LoadOp, store_op: gpu.StoreOp, clear: gpu.ClearColor) -> gpu.RenderPass fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_begin_render(mtl_store, issuer, move e, target, load, store_op, clear)?
+        } else {
+            vk_op_begin_render(vk_store, issuer, move e, target, load, store_op, clear)?
+        }
+    }
+
+    fn begin_render_builder(move e: gpu.Encoder) -> gpu.RenderPassBuilder fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_begin_render_builder(mtl_store, issuer, move e)?
+        } else {
+            vk_op_begin_render_builder(vk_store, issuer, move e)?
+        }
+    }
+
+    fn add_color_attachment(mut b: gpu.RenderPassBuilder, target: gpu.Texture, load: gpu.LoadOp, store_op: gpu.StoreOp, clear: gpu.ClearColor) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_add_color_attachment(mtl_store, issuer, mut b, target, load, store_op, clear)?
+        } else {
+            vk_op_add_color_attachment(vk_store, issuer, mut b, target, load, store_op, clear)?
+        }
+    }
+
+    fn add_color_attachment_resolve(mut b: gpu.RenderPassBuilder, target: gpu.Texture, resolve: gpu.Texture, load: gpu.LoadOp, store_op: gpu.StoreOp, clear: gpu.ClearColor) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_add_color_attachment_resolve(mtl_store, issuer, mut b, target, resolve, load, store_op, clear)?
+        } else {
+            vk_op_add_color_attachment_resolve(vk_store, issuer, mut b, target, resolve, load, store_op, clear)?
+        }
+    }
+
+    fn set_depth_attachment(mut b: gpu.RenderPassBuilder, target: gpu.Texture, desc: gpu.DepthAttachmentDesc) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_depth_attachment(mtl_store, issuer, mut b, target, desc)?
+        } else {
+            vk_op_set_depth_attachment(vk_store, issuer, mut b, target, desc)?
+        }
+    }
+
+    fn start_render(move b: gpu.RenderPassBuilder) -> gpu.RenderPass fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_start_render(mtl_store, issuer, move b)?
+        } else {
+            vk_op_start_render(vk_store, issuer, move b)?
+        }
+    }
+
+    fn discard_render_builder(move b: gpu.RenderPassBuilder) -> gpu.Encoder {
+        if std.os.target() is .MacOs {
+            mtl_op_discard_render_builder(mtl_store, issuer, move b)
+        } else {
+            vk_op_discard_render_builder(vk_store, issuer, move b)
+        }
+    }
+
+    fn set_render_pipeline(mut p: gpu.RenderPass, pipe: gpu.Pipeline) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_render_pipeline(mtl_store, issuer, mut p, pipe)?
+        } else {
+            vk_op_set_render_pipeline(vk_store, issuer, mut p, pipe)?
+        }
+    }
+
+    fn set_render_bind_group(mut p: gpu.RenderPass, index: u32, group: gpu.BindGroup) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_render_bind_group(mtl_store, issuer, mut p, index, group)?
+        } else {
+            vk_op_set_render_bind_group(vk_store, issuer, mut p, index, group)?
+        }
+    }
+
+    fn set_render_bind_group_dynamic(mut p: gpu.RenderPass, index: u32, group: gpu.BindGroup, dynamic_offsets: [u32]) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_render_bind_group_dynamic(mtl_store, issuer, mut p, index, group, dynamic_offsets)?
+        } else {
+            vk_op_set_render_bind_group_dynamic(vk_store, issuer, mut p, index, group, dynamic_offsets)?
+        }
+    }
+
+    fn set_render_push_constants(mut p: gpu.RenderPass, offset: u32, data: [u8]) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_render_push_constants(mtl_store, issuer, mut p, offset, data)?
+        } else {
+            vk_op_set_render_push_constants(vk_store, issuer, mut p, offset, data)?
+        }
+    }
+
+    fn set_vertex_buffer(mut p: gpu.RenderPass, slot: u32, b: gpu.Buffer, offset: u64, size: u64) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_vertex_buffer(mtl_store, issuer, mut p, slot, b, offset, size)?
+        } else {
+            vk_op_set_vertex_buffer(vk_store, issuer, mut p, slot, b, offset, size)?
+        }
+    }
+
+    fn set_index_buffer(mut p: gpu.RenderPass, b: gpu.Buffer, format: gpu.IndexFormat, offset: u64, size: u64) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_index_buffer(mtl_store, issuer, mut p, b, format, offset, size)?
+        } else {
+            vk_op_set_index_buffer(vk_store, issuer, mut p, b, format, offset, size)?
+        }
+    }
+
+    fn set_scissor(mut p: gpu.RenderPass, rect: gpu.DeviceBox) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_scissor(mtl_store, issuer, mut p, rect)?
+        } else {
+            vk_op_set_scissor(vk_store, issuer, mut p, rect)?
+        }
+    }
+
+    fn set_viewport(mut p: gpu.RenderPass, vp: gpu.Viewport) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_viewport(mtl_store, issuer, mut p, vp)?
+        } else {
+            vk_op_set_viewport(vk_store, issuer, mut p, vp)?
+        }
+    }
+
+    fn set_stencil_reference(mut p: gpu.RenderPass, reference: u32) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_stencil_reference(mtl_store, issuer, mut p, reference)?
+        } else {
+            vk_op_set_stencil_reference(vk_store, issuer, mut p, reference)?
+        }
+    }
+
+    fn draw(mut p: gpu.RenderPass, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_draw(mtl_store, issuer, mut p, vertices, instances, first_vertex, first_instance)?
+        } else {
+            vk_op_draw(vk_store, issuer, mut p, vertices, instances, first_vertex, first_instance)?
+        }
+    }
+
+    fn draw_indexed(mut p: gpu.RenderPass, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_draw_indexed(mtl_store, issuer, mut p, indices, instances, first_index, base_vertex, first_instance)?
+        } else {
+            vk_op_draw_indexed(vk_store, issuer, mut p, indices, instances, first_index, base_vertex, first_instance)?
+        }
+    }
+
+    fn draw_indirect(mut p: gpu.RenderPass, indirect: gpu.Buffer, offset: u64) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_draw_indirect(mtl_store, issuer, mut p, indirect, offset)?
+        } else {
+            vk_op_draw_indirect(vk_store, issuer, mut p, indirect, offset)?
+        }
+    }
+
+    fn draw_indexed_indirect(mut p: gpu.RenderPass, indirect: gpu.Buffer, offset: u64) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_draw_indexed_indirect(mtl_store, issuer, mut p, indirect, offset)?
+        } else {
+            vk_op_draw_indexed_indirect(vk_store, issuer, mut p, indirect, offset)?
+        }
+    }
+
+    fn end_render(move p: gpu.RenderPass) -> gpu.Encoder fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_end_render(mtl_store, issuer, move p)?
+        } else {
+            vk_op_end_render(vk_store, issuer, move p)?
+        }
+    }
+
+    fn submit(move cmd: gpu.CommandBuffer) -> gpu.Fence fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_submit(mtl_store, issuer, move cmd)?
+        } else {
+            vk_op_submit(vk_store, issuer, move cmd)?
+        }
+    }
+
+    fn poll_fence(fence: gpu.Fence) -> bool {
+        if std.os.target() is .MacOs {
+            mtl_op_poll_fence(mtl_store, issuer, fence)
+        } else {
+            vk_op_poll_fence(vk_store, issuer, fence)
+        }
+    }
+
+    fn wait_fence(fence: gpu.Fence) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_wait_fence(mtl_store, issuer, fence)?
+        } else {
+            vk_op_wait_fence(vk_store, issuer, fence)?
+        }
+    }
+
+    fn fence_gpu_time_ns(fence: gpu.Fence) -> Option<u64> {
+        if std.os.target() is .MacOs {
+            mtl_op_fence_gpu_time_ns(mtl_store, issuer, fence)
+        } else {
+            vk_op_fence_gpu_time_ns(vk_store, issuer, fence)
+        }
+    }
+
+    fn create_texture_view(t: gpu.Texture, desc: gpu.TextureViewDesc) -> gpu.TextureView fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_create_texture_view(mtl_store, issuer, t, desc)?
+        } else {
+            vk_op_create_texture_view(vk_store, issuer, t, desc)?
+        }
+    }
+
+    fn destroy_texture_view(move v: gpu.TextureView) {
+        if std.os.target() is .MacOs {
+            mtl_op_destroy_texture_view(mtl_store, issuer, move v)
+        } else {
+            vk_op_destroy_texture_view(vk_store, issuer, move v)
+        }
+    }
+
+    fn create_depth_pipeline(
+        vs_shader: gpu.Shader, vs_entry: str,
+        vertex_buffers: [gpu.VertexBufferLayout], vertex_attrs: [gpu.VertexAttribute],
+        desc: gpu.GraphicsPipelineDesc,
+    ) -> gpu.Pipeline fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_create_depth_pipeline(mtl_store, issuer, vs_shader, vs_entry, vertex_buffers, vertex_attrs, desc)?
+        } else {
+            vk_op_create_depth_pipeline(vk_store, issuer, vs_shader, vs_entry, vertex_buffers, vertex_attrs, desc)?
+        }
+    }
+
+    fn bind_texture_view(mut bg: gpu.BindGroupBuilder, binding: u32, v: gpu.TextureView) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_bind_texture_view(mtl_store, issuer, mut bg, binding, v)?
+        } else {
+            vk_op_bind_texture_view(vk_store, issuer, mut bg, binding, v)?
+        }
+    }
+
+    fn bind_storage_texture_view(mut bg: gpu.BindGroupBuilder, binding: u32, v: gpu.TextureView, access: gpu.StorageAccess) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_bind_storage_texture_view(mtl_store, issuer, mut bg, binding, v, access)?
+        } else {
+            vk_op_bind_storage_texture_view(vk_store, issuer, mut bg, binding, v, access)?
+        }
+    }
+
+    fn copy_buf_to_tex_region(mut e: gpu.Encoder, src: gpu.Buffer, src_off: u64, layout: gpu.RowLayout, dst: gpu.Texture, r#region: gpu.TextureRegion) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_copy_buf_to_tex_region(mtl_store, issuer, mut e, src, src_off, layout, dst, r#region)?
+        } else {
+            vk_op_copy_buf_to_tex_region(vk_store, issuer, mut e, src, src_off, layout, dst, r#region)?
+        }
+    }
+
+    fn copy_tex_to_buf_region(mut e: gpu.Encoder, src: gpu.Texture, r#region: gpu.TextureRegion, dst: gpu.Buffer, dst_off: u64, layout: gpu.RowLayout) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_copy_tex_to_buf_region(mtl_store, issuer, mut e, src, r#region, dst, dst_off, layout)?
+        } else {
+            vk_op_copy_tex_to_buf_region(vk_store, issuer, mut e, src, r#region, dst, dst_off, layout)?
+        }
+    }
+
+    fn add_color_view_attachment(mut b: gpu.RenderPassBuilder, target: gpu.TextureView, load: gpu.LoadOp, store_op: gpu.StoreOp, clear: gpu.ClearColor) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_add_color_view_attachment(mtl_store, issuer, mut b, target, load, store_op, clear)?
+        } else {
+            vk_op_add_color_view_attachment(vk_store, issuer, mut b, target, load, store_op, clear)?
+        }
+    }
+
+    fn set_depth_view_attachment(mut b: gpu.RenderPassBuilder, target: gpu.TextureView, desc: gpu.DepthAttachmentDesc) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_set_depth_view_attachment(mtl_store, issuer, mut b, target, desc)?
+        } else {
+            vk_op_set_depth_view_attachment(vk_store, issuer, mut b, target, desc)?
+        }
+    }
+
+    fn create_surface(handle: gpu.NativeSurfaceHandle, config: gpu.SurfaceConfig) -> gpu.Surface fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_create_surface(mtl_store, issuer, handle, config)?
+        } else {
+            vk_op_create_surface(vk_store, issuer, handle, config)?
+        }
+    }
+
+    fn configure_surface(mut s: gpu.Surface, config: gpu.SurfaceConfig) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_configure_surface(mtl_store, issuer, mut s, config)?
+        } else {
+            vk_op_configure_surface(vk_store, issuer, mut s, config)?
+        }
+    }
+
+    fn acquire_texture(mut s: gpu.Surface) -> gpu.Texture fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_acquire_texture(mtl_store, issuer, mut s)?
+        } else {
+            vk_op_acquire_texture(vk_store, issuer, mut s)?
+        }
+    }
+
+    fn present_texture(mut s: gpu.Surface, move t: gpu.Texture) fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_present_texture(mtl_store, issuer, mut s, move t)?
+        } else {
+            vk_op_present_texture(vk_store, issuer, mut s, move t)?
+        }
+    }
+
+    fn destroy_surface(move s: gpu.Surface) {
+        if std.os.target() is .MacOs {
+            mtl_op_destroy_surface(mtl_store, issuer, move s)
+        } else {
+            vk_op_destroy_surface(vk_store, issuer, move s)
+        }
+    }
+
+    fn supports_external(kind: gpu.ExternalHandleKind) -> bool {
+        if std.os.target() is .MacOs {
+            mtl_op_supports_external(mtl_store, issuer, kind)
+        } else {
+            vk_op_supports_external(vk_store, issuer, kind)
+        }
+    }
+
+    fn import_texture(desc: gpu.TextureDesc, handle: gpu.ExternalHandle) -> gpu.Texture fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_import_texture(mtl_store, issuer, desc, handle)?
+        } else {
+            vk_op_import_texture(vk_store, issuer, desc, handle)?
+        }
+    }
+
+    fn export_texture(t: gpu.Texture, kind: gpu.ExternalHandleKind) -> gpu.ExternalHandle fails { gpu.Error } {
+        if std.os.target() is .MacOs {
+            mtl_op_export_texture(mtl_store, issuer, t, kind)?
+        } else {
+            vk_op_export_texture(vk_store, issuer, t, kind)?
+        }
+    }
+
+    fn ray_tracing_capabilities() -> gpu.RayTracingCapabilities {
+        if std.os.target() is .MacOs {
+            mtl_op_ray_tracing_capabilities(mtl_store, issuer)
+        } else {
+            vk_op_ray_tracing_capabilities(vk_store, issuer)
+        }
+    }
+
+}
+
+/// Returns the default hardware backend for the current target OS, or `.None` when no native
+/// backend is provided (for example WebAssembly).
+@inline
+pub fn default_backend() -> Option<gpu.BackendKind> {
+    if std.os.target() is .MacOs {
+        .Some(.Metal)
+    } else if std.os.target() is .Linux || std.os.target() is .Windows {
+        .Some(.Vulkan)
+    } else {
+        .None
+    }
+}

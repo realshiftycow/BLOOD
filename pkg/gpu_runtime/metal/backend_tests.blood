@@ -1,0 +1,16 @@
+namespace gpu_runtime
+
+test "Metal surface options follow usage and presentation mode" {
+    let config = gpu.SurfaceConfig {
+        width: 8u32, height: 8u32, format: .Bgra8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+    }
+    assert mtl_layer_options(config) == (true, true)
+    config.present_mode = .Immediate
+    assert mtl_layer_options(config) == (true, false)
+    config.present_mode = .Mailbox
+    for bit in [gpu.TEX_COPY_SRC, gpu.TEX_COPY_DST, gpu.TEX_SAMPLED, gpu.TEX_STORAGE] {
+        config.usage = gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | bit)
+        assert mtl_layer_options(config) == (false, true)
+    }
+}

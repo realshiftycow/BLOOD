@@ -1,0 +1,518 @@
+/// Pure-CPU behavioral tests for gpu_runtime core helpers: pipeline-cache blob framing, device
+/// fingerprints, DXGI and Metal pixel-format mappings, arm64 Metal ABI struct sizes, shader
+/// reflection over the shared fixtures, and the Windows D3D12 loader probe. These run on every OS
+/// without a GPU.
+namespace gpu_runtime
+
+priv fn core_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn core_copy_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn core_prefix_bytes(bytes: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        out.push_byte(bytes[i])
+    }
+    out
+}
+
+priv fn core_trailing_bytes(bytes: [u8], extra: u8) -> Vec<u8> {
+    let out = core_copy_bytes(bytes)
+    out.push_byte(extra)
+    out
+}
+
+priv fn core_flipped_byte(bytes: [u8], at: u64) -> Vec<u8> {
+    let out = core_copy_bytes(bytes)
+    out[at] = out[at] ^ 0x01u8
+    out
+}
+
+priv fn core_patched_u64(bytes: [u8], at: u64, value: u64) -> Vec<u8> {
+    let out = core_copy_bytes(bytes)
+    out.put_u64_le(at, value)
+    out
+}
+
+priv fn core_decode_rejects(blob: [u8], device_hash: u64, driver_hash: u64) -> bool {
+    try {
+        let _ = decode_pipeline_cache(blob, device_hash, driver_hash)?
+        false
+    } catch {
+        e => e is .InvalidDesc
+    }
+}
+
+priv fn core_encode_rejects(device_hash: u64, driver_hash: u64, payload: [u8]) -> bool {
+    try {
+        let _ = encode_pipeline_cache(device_hash, driver_hash, payload)?
+        false
+    } catch {
+        e => e is .InvalidDesc
+    }
+}
+
+priv fn core_binding_is(
+    b: shader_reflect.SpirvBinding,
+    var_id: u32,
+    set: u32,
+    binding: u32,
+    kind: shader_reflect.SpirvDescriptorKind,
+    non_writable: bool,
+) -> bool {
+    b.var_id == var_id
+        && b.set == set
+        && b.binding == binding
+        && b.kind == kind
+        && b.non_writable == non_writable
+}
+
+test "encode_pipeline_cache and decode_pipeline_cache round-trip populated and empty payloads" {
+    let device_hash = 0x1122_3344_5566_7788u64
+    let driver_hash = 0x99aa_bbcc_ddee_ff00u64
+
+    let empty: Vec<u8> = []
+    let encoded_empty = encode_pipeline_cache(device_hash, driver_hash, empty.view_of())?
+    assert encoded_empty.len() == gpu.CACHE_HEADER_BYTES
+    let decoded_empty = decode_pipeline_cache(encoded_empty.view_of(), device_hash, driver_hash)?
+    assert decoded_empty.len() == 0u64
+
+    let payload: [u8; 9] = [0u8, 1u8, 2u8, 3u8, 4u8, 250u8, 251u8, 252u8, 253u8]
+    let blob = encode_pipeline_cache(device_hash, driver_hash, payload)?
+    assert blob.len() == gpu.CACHE_HEADER_BYTES + payload.len()
+    let decoded = decode_pipeline_cache(blob.view_of(), device_hash, driver_hash)?
+    assert core_bytes_eq(decoded.view_of(), payload)
+
+    let .Some(header) = gpu.CacheHeader.decode_le(blob.view_of()) else { assert false; return }
+    assert header.magic == PIPELINE_CACHE_MAGIC
+    assert header.version == PIPELINE_CACHE_VERSION
+    assert header.device_hash == device_hash
+    assert header.source_hash == driver_hash
+    assert header.payload_bytes == payload.len()
+}
+
+test "decode_pipeline_cache rejects wrong hashes, truncated blobs, trailing bytes, and corruption" {
+    let device_hash = 0x0102_0304_0506_0708u64
+    let driver_hash = 0x1112_1314_1516_1718u64
+    let payload: [u8; 7] = [11u8, 22u8, 33u8, 44u8, 55u8, 66u8, 77u8]
+    let blob = encode_pipeline_cache(device_hash, driver_hash, payload)?
+    let blob_bytes = blob.view_of()
+
+    assert core_decode_rejects(blob_bytes, device_hash + 1u64, driver_hash)
+    assert core_decode_rejects(blob_bytes, device_hash, driver_hash + 1u64)
+
+    let empty: Vec<u8> = []
+    assert core_decode_rejects(empty.view_of(), device_hash, driver_hash)
+    let truncated_header = core_prefix_bytes(blob_bytes, gpu.CACHE_HEADER_BYTES - 1u64)
+    assert core_decode_rejects(truncated_header.view_of(), device_hash, driver_hash)
+    let truncated_payload = core_prefix_bytes(blob_bytes, blob.len() - 1u64)
+    assert core_decode_rejects(truncated_payload.view_of(), device_hash, driver_hash)
+    let trailing = core_trailing_bytes(blob_bytes, 0x5au8)
+    assert core_decode_rejects(trailing.view_of(), device_hash, driver_hash)
+
+    let corrupted_payload = core_flipped_byte(blob_bytes, gpu.CACHE_HEADER_BYTES + 2u64)
+    assert core_decode_rejects(corrupted_payload.view_of(), device_hash, driver_hash)
+    let corrupted_header = core_flipped_byte(blob_bytes, 41u64)
+    assert core_decode_rejects(corrupted_header.view_of(), device_hash, driver_hash)
+
+    let oversized_header = core_patched_u64(blob_bytes, 32u64, MAX_PAYLOAD_BYTES + 1u64)
+    assert core_decode_rejects(oversized_header.view_of(), device_hash, driver_hash)
+}
+
+test "encode_pipeline_cache rejects a payload over the blob budget" {
+    let device_hash = 0x0f0e_0d0c_0b0a_0908u64
+    let driver_hash = 0x0809_0a0b_0c0d_0e0fu64
+    let oversized: Vec<u8> = std.bytes.Bytes.zeroed(MAX_PAYLOAD_BYTES + 1u64).into_vec()
+    assert core_encode_rejects(device_hash, driver_hash, oversized.view_of())
+}
+
+test "device_fingerprint is deterministic and sensitive to every device field" {
+    let uuid: [u8; 16] = [
+        0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xbau8, 0xdcu8, 0xfeu8,
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8,
+    ]
+    let base = device_fingerprint(.Vulkan, 0x10deu32, 0x2684u32, 0x535_0001u32, uuid)
+    assert device_fingerprint(.Vulkan, 0x10deu32, 0x2684u32, 0x535_0001u32, uuid) == base
+
+    let backends: [gpu.BackendKind; 5] = [.Sim, .Metal, .Vulkan, .D3d12, .WebGpu]
+    let seen: Vec<u64> = Vec.with_capacity<u64>(5u64)
+    for backend in backends {
+        let fp = device_fingerprint(backend, 0x10deu32, 0x2684u32, 0x535_0001u32, uuid)
+        if backend is .Vulkan {
+            assert fp == base
+        } else {
+            assert fp != base
+        }
+        for i in 0..seen.len() {
+            assert fp != seen[i]
+        }
+        seen.push(fp)
+    }
+
+    assert device_fingerprint(.Vulkan, 0x10dfu32, 0x2684u32, 0x535_0001u32, uuid) != base
+    assert device_fingerprint(.Vulkan, 0x10deu32, 0x2685u32, 0x535_0001u32, uuid) != base
+    assert device_fingerprint(.Vulkan, 0x10deu32, 0x2684u32, 0x535_0002u32, uuid) != base
+
+    let other_uuid: [u8; 16] = [
+        0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xbau8, 0xdcu8, 0xfeu8,
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xeeu8,
+    ]
+    assert device_fingerprint(.Vulkan, 0x10deu32, 0x2684u32, 0x535_0001u32, other_uuid) != base
+
+    let short_uuid: [u8; 8] = [0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xbau8, 0xdcu8, 0xfeu8]
+    assert device_fingerprint(.Vulkan, 0x10deu32, 0x2684u32, 0x535_0001u32, short_uuid) != base
+}
+
+test "d3d12_format_for maps all 25 TextureFormat variants to exact distinct DXGI formats" {
+    assert d3d12_format_for(.R8Unorm) == 61u32
+    assert d3d12_format_for(.Rg8Uint) == 50u32
+    assert d3d12_format_for(.R16Float) == 54u32
+    assert d3d12_format_for(.Rgba8Unorm) == 28u32
+    assert d3d12_format_for(.Rgba8UnormSrgb) == 29u32
+    assert d3d12_format_for(.Bgra8Unorm) == 87u32
+    assert d3d12_format_for(.Bgra8UnormSrgb) == 91u32
+    assert d3d12_format_for(.Rgba16Float) == 10u32
+    assert d3d12_format_for(.Rgba32Float) == 2u32
+    assert d3d12_format_for(.Depth32Float) == 40u32
+    assert d3d12_format_for(.Rg8Unorm) == 49u32
+    assert d3d12_format_for(.R16Uint) == 57u32
+    assert d3d12_format_for(.Rg16Float) == 34u32
+    assert d3d12_format_for(.Rgba16Uint) == 12u32
+    assert d3d12_format_for(.R32Float) == 41u32
+    assert d3d12_format_for(.R32Uint) == 42u32
+    assert d3d12_format_for(.R32Sint) == 43u32
+    assert d3d12_format_for(.Rg32Float) == 16u32
+    assert d3d12_format_for(.Rg32Uint) == 17u32
+    assert d3d12_format_for(.Rgba32Uint) == 3u32
+    assert d3d12_format_for(.Rgb10A2Unorm) == 24u32
+    assert d3d12_format_for(.Rg11B10Float) == 26u32
+    assert d3d12_format_for(.Depth16Unorm) == 55u32
+    assert d3d12_format_for(.Stencil8) == 45u32
+    assert d3d12_format_for(.Depth32FloatStencil8) == 20u32
+
+    let values: [u32; 25] = [
+        d3d12_format_for(.R8Unorm),
+        d3d12_format_for(.Rg8Uint),
+        d3d12_format_for(.R16Float),
+        d3d12_format_for(.Rgba8Unorm),
+        d3d12_format_for(.Rgba8UnormSrgb),
+        d3d12_format_for(.Bgra8Unorm),
+        d3d12_format_for(.Bgra8UnormSrgb),
+        d3d12_format_for(.Rgba16Float),
+        d3d12_format_for(.Rgba32Float),
+        d3d12_format_for(.Depth32Float),
+        d3d12_format_for(.Rg8Unorm),
+        d3d12_format_for(.R16Uint),
+        d3d12_format_for(.Rg16Float),
+        d3d12_format_for(.Rgba16Uint),
+        d3d12_format_for(.R32Float),
+        d3d12_format_for(.R32Uint),
+        d3d12_format_for(.R32Sint),
+        d3d12_format_for(.Rg32Float),
+        d3d12_format_for(.Rg32Uint),
+        d3d12_format_for(.Rgba32Uint),
+        d3d12_format_for(.Rgb10A2Unorm),
+        d3d12_format_for(.Rg11B10Float),
+        d3d12_format_for(.Depth16Unorm),
+        d3d12_format_for(.Stencil8),
+        d3d12_format_for(.Depth32FloatStencil8),
+    ]
+    for i in 0..values.len() {
+        assert values[i] != 0u32
+        for j in 0..i {
+            assert values[i] != values[j]
+        }
+    }
+}
+
+test "mtl_pixel_format maps all 25 TextureFormat variants to exact distinct Metal formats" {
+    assert mtl_pixel_format(.R8Unorm) == 10u64
+    assert mtl_pixel_format(.Rg8Uint) == 33u64
+    assert mtl_pixel_format(.R16Float) == 25u64
+    assert mtl_pixel_format(.Rgba8Unorm) == 70u64
+    assert mtl_pixel_format(.Rgba8UnormSrgb) == 71u64
+    assert mtl_pixel_format(.Bgra8Unorm) == 80u64
+    assert mtl_pixel_format(.Bgra8UnormSrgb) == 81u64
+    assert mtl_pixel_format(.Rgba16Float) == 115u64
+    assert mtl_pixel_format(.Rgba32Float) == 125u64
+    assert mtl_pixel_format(.Depth32Float) == 252u64
+    assert mtl_pixel_format(.Rg8Unorm) == 30u64
+    assert mtl_pixel_format(.R16Uint) == 23u64
+    assert mtl_pixel_format(.Rg16Float) == 65u64
+    assert mtl_pixel_format(.Rgba16Uint) == 113u64
+    assert mtl_pixel_format(.R32Float) == 55u64
+    assert mtl_pixel_format(.R32Uint) == 53u64
+    assert mtl_pixel_format(.R32Sint) == 54u64
+    assert mtl_pixel_format(.Rg32Float) == 105u64
+    assert mtl_pixel_format(.Rg32Uint) == 103u64
+    assert mtl_pixel_format(.Rgba32Uint) == 123u64
+    assert mtl_pixel_format(.Rgb10A2Unorm) == 90u64
+    assert mtl_pixel_format(.Rg11B10Float) == 92u64
+    assert mtl_pixel_format(.Depth16Unorm) == 250u64
+    assert mtl_pixel_format(.Stencil8) == 253u64
+    assert mtl_pixel_format(.Depth32FloatStencil8) == 260u64
+
+    let values: [u64; 25] = [
+        mtl_pixel_format(.R8Unorm),
+        mtl_pixel_format(.Rg8Uint),
+        mtl_pixel_format(.R16Float),
+        mtl_pixel_format(.Rgba8Unorm),
+        mtl_pixel_format(.Rgba8UnormSrgb),
+        mtl_pixel_format(.Bgra8Unorm),
+        mtl_pixel_format(.Bgra8UnormSrgb),
+        mtl_pixel_format(.Rgba16Float),
+        mtl_pixel_format(.Rgba32Float),
+        mtl_pixel_format(.Depth32Float),
+        mtl_pixel_format(.Rg8Unorm),
+        mtl_pixel_format(.R16Uint),
+        mtl_pixel_format(.Rg16Float),
+        mtl_pixel_format(.Rgba16Uint),
+        mtl_pixel_format(.R32Float),
+        mtl_pixel_format(.R32Uint),
+        mtl_pixel_format(.R32Sint),
+        mtl_pixel_format(.Rg32Float),
+        mtl_pixel_format(.Rg32Uint),
+        mtl_pixel_format(.Rgba32Uint),
+        mtl_pixel_format(.Rgb10A2Unorm),
+        mtl_pixel_format(.Rg11B10Float),
+        mtl_pixel_format(.Depth16Unorm),
+        mtl_pixel_format(.Stencil8),
+        mtl_pixel_format(.Depth32FloatStencil8),
+    ]
+    for i in 0..values.len() {
+        assert values[i] != 0u64
+        for j in 0..i {
+            assert values[i] != values[j]
+        }
+    }
+}
+
+test "mtl_vertex_format maps all 27 VertexFormat variants to exact distinct Metal formats" {
+    assert mtl_vertex_format(.Float32) == 28u64
+    assert mtl_vertex_format(.Float32x2) == 29u64
+    assert mtl_vertex_format(.Float32x3) == 30u64
+    assert mtl_vertex_format(.Float32x4) == 31u64
+    assert mtl_vertex_format(.Uint32) == 36u64
+    assert mtl_vertex_format(.Uint32x2) == 37u64
+    assert mtl_vertex_format(.Uint32x4) == 39u64
+    assert mtl_vertex_format(.Sint32) == 32u64
+    assert mtl_vertex_format(.Unorm8x4) == 9u64
+    assert mtl_vertex_format(.Float16x2) == 25u64
+    assert mtl_vertex_format(.Float16x4) == 27u64
+    assert mtl_vertex_format(.Snorm8x4) == 12u64
+    assert mtl_vertex_format(.Uint8x4) == 3u64
+    assert mtl_vertex_format(.Sint8x4) == 6u64
+    assert mtl_vertex_format(.Unorm16x2) == 19u64
+    assert mtl_vertex_format(.Snorm16x2) == 22u64
+    assert mtl_vertex_format(.Uint16x2) == 13u64
+    assert mtl_vertex_format(.Sint16x2) == 16u64
+    assert mtl_vertex_format(.Unorm16x4) == 21u64
+    assert mtl_vertex_format(.Snorm16x4) == 24u64
+    assert mtl_vertex_format(.Uint16x4) == 15u64
+    assert mtl_vertex_format(.Sint16x4) == 18u64
+    assert mtl_vertex_format(.Uint32x3) == 38u64
+    assert mtl_vertex_format(.Sint32x2) == 33u64
+    assert mtl_vertex_format(.Sint32x3) == 34u64
+    assert mtl_vertex_format(.Sint32x4) == 35u64
+    assert mtl_vertex_format(.Unorm10_10_10_2) == 41u64
+
+    let values: [u64; 27] = [
+        mtl_vertex_format(.Float32),
+        mtl_vertex_format(.Float32x2),
+        mtl_vertex_format(.Float32x3),
+        mtl_vertex_format(.Float32x4),
+        mtl_vertex_format(.Uint32),
+        mtl_vertex_format(.Uint32x2),
+        mtl_vertex_format(.Uint32x4),
+        mtl_vertex_format(.Sint32),
+        mtl_vertex_format(.Unorm8x4),
+        mtl_vertex_format(.Float16x2),
+        mtl_vertex_format(.Float16x4),
+        mtl_vertex_format(.Snorm8x4),
+        mtl_vertex_format(.Uint8x4),
+        mtl_vertex_format(.Sint8x4),
+        mtl_vertex_format(.Unorm16x2),
+        mtl_vertex_format(.Snorm16x2),
+        mtl_vertex_format(.Uint16x2),
+        mtl_vertex_format(.Sint16x2),
+        mtl_vertex_format(.Unorm16x4),
+        mtl_vertex_format(.Snorm16x4),
+        mtl_vertex_format(.Uint16x4),
+        mtl_vertex_format(.Sint16x4),
+        mtl_vertex_format(.Uint32x3),
+        mtl_vertex_format(.Sint32x2),
+        mtl_vertex_format(.Sint32x3),
+        mtl_vertex_format(.Sint32x4),
+        mtl_vertex_format(.Unorm10_10_10_2),
+    ]
+    for i in 0..values.len() {
+        assert values[i] != 0u64
+        for j in 0..i {
+            assert values[i] != values[j]
+        }
+    }
+}
+
+test "Metal ABI value structs match arm64 C layout sizes" {
+    assert std.mem.size_of<MtlSize>() == 24u64
+    assert std.mem.size_of<MtlOrigin>() == 24u64
+    assert std.mem.size_of<MtlRegion>() == 48u64
+    assert std.mem.size_of<MtlClearColor>() == 32u64
+    assert std.mem.size_of<MtlViewport>() == 48u64
+    assert std.mem.size_of<MtlScissorRect>() == 32u64
+    assert std.mem.size_of<NsRange>() == 16u64
+}
+
+test "shader_reflect parses all 8 SPIR-V fixtures with exact entries, local sizes, and bindings" {
+    let vec_add = shader_reflect.parse_spirv(spv_to_bytes(SPV_VEC_ADD))?
+    assert vec_add.entry_points.len() == 1u64
+    let vec_add_ep = vec_add.entry_points[0u64]
+    assert vec_add_ep.name == "main" && vec_add_ep.execution_model == 5u32 && vec_add_ep.id == 4u32
+    assert vec_add_ep.has_local_size && vec_add_ep.local_size[0] == 64u32 && vec_add_ep.local_size[1] == 1u32 && vec_add_ep.local_size[2] == 1u32
+    assert !vec_add.has_push_constants && vec_add.bindings.len() == 3u64
+    assert core_binding_is(vec_add.bindings[0u64], 26u32, 0u32, 0u32, .StorageBufferReadOnly, true)
+    assert core_binding_is(vec_add.bindings[1u64], 34u32, 0u32, 1u32, .StorageBufferReadOnly, true)
+    assert core_binding_is(vec_add.bindings[2u64], 19u32, 0u32, 2u32, .StorageBuffer, false)
+
+    let atomic_sum = shader_reflect.parse_spirv(spv_to_bytes(SPV_ATOMIC_SUM))?
+    assert atomic_sum.entry_points.len() == 1u64
+    let atomic_ep = atomic_sum.entry_points[0u64]
+    assert atomic_ep.name == "main" && atomic_ep.execution_model == 5u32 && atomic_ep.id == 4u32
+    assert atomic_ep.has_local_size && atomic_ep.local_size[0] == 64u32 && atomic_ep.local_size[1] == 1u32 && atomic_ep.local_size[2] == 1u32
+    assert !atomic_sum.has_push_constants && atomic_sum.bindings.len() == 2u64
+    assert core_binding_is(atomic_sum.bindings[0u64], 28u32, 0u32, 0u32, .StorageBufferReadOnly, true)
+    assert core_binding_is(atomic_sum.bindings[1u64], 20u32, 0u32, 1u32, .StorageBuffer, false)
+
+    let push_scale = shader_reflect.parse_spirv(spv_to_bytes(SPV_PUSH_SCALE))?
+    assert push_scale.entry_points.len() == 1u64
+    let push_ep = push_scale.entry_points[0u64]
+    assert push_ep.name == "main" && push_ep.execution_model == 5u32 && push_ep.id == 4u32
+    assert push_ep.has_local_size && push_ep.local_size[0] == 64u32 && push_ep.local_size[1] == 1u32 && push_ep.local_size[2] == 1u32
+    assert push_scale.has_push_constants && push_scale.push_constant_var_id == 29u32
+    assert push_scale.bindings.len() == 2u64
+    assert core_binding_is(push_scale.bindings[0u64], 19u32, 0u32, 0u32, .StorageBuffer, false)
+    assert core_binding_is(push_scale.bindings[1u64], 36u32, 0u32, 1u32, .UniformBuffer, false)
+
+    let storage_tex = shader_reflect.parse_spirv(spv_to_bytes(SPV_STORAGE_TEX))?
+    assert storage_tex.entry_points.len() == 1u64
+    let storage_ep = storage_tex.entry_points[0u64]
+    assert storage_ep.name == "main" && storage_ep.execution_model == 5u32 && storage_ep.id == 4u32
+    assert storage_ep.has_local_size && storage_ep.local_size[0] == 4u32 && storage_ep.local_size[1] == 4u32 && storage_ep.local_size[2] == 1u32
+    assert !storage_tex.has_push_constants && storage_tex.bindings.len() == 1u64
+    assert core_binding_is(storage_tex.bindings[0u64], 21u32, 0u32, 0u32, .StorageImage, false)
+
+    let quad_vs = shader_reflect.parse_spirv(spv_to_bytes(SPV_QUAD_VS))?
+    assert quad_vs.entry_points.len() == 1u64
+    let quad_vs_ep = quad_vs.entry_points[0u64]
+    assert quad_vs_ep.name == "main" && quad_vs_ep.execution_model == 0u32 && quad_vs_ep.id == 4u32
+    assert !quad_vs_ep.has_local_size && quad_vs_ep.local_size[0] == 1u32 && quad_vs_ep.local_size[1] == 1u32 && quad_vs_ep.local_size[2] == 1u32
+    assert !quad_vs.has_push_constants && quad_vs.bindings.len() == 1u64
+    assert core_binding_is(quad_vs.bindings[0u64], 35u32, 0u32, 0u32, .UniformBuffer, false)
+
+    let quad_fs = shader_reflect.parse_spirv(spv_to_bytes(SPV_QUAD_FS))?
+    assert quad_fs.entry_points.len() == 1u64
+    let quad_fs_ep = quad_fs.entry_points[0u64]
+    assert quad_fs_ep.name == "main" && quad_fs_ep.execution_model == 4u32 && quad_fs_ep.id == 4u32
+    assert !quad_fs_ep.has_local_size && quad_fs_ep.local_size[0] == 1u32 && quad_fs_ep.local_size[1] == 1u32 && quad_fs_ep.local_size[2] == 1u32
+    assert !quad_fs.has_push_constants && quad_fs.bindings.len() == 0u64
+
+    let mrt_fs = shader_reflect.parse_spirv(spv_to_bytes(SPV_MRT_FS))?
+    assert mrt_fs.entry_points.len() == 1u64
+    let mrt_fs_ep = mrt_fs.entry_points[0u64]
+    assert mrt_fs_ep.name == "main" && mrt_fs_ep.execution_model == 4u32 && mrt_fs_ep.id == 4u32
+    assert !mrt_fs_ep.has_local_size && mrt_fs_ep.local_size[0] == 1u32 && mrt_fs_ep.local_size[1] == 1u32 && mrt_fs_ep.local_size[2] == 1u32
+    assert !mrt_fs.has_push_constants && mrt_fs.bindings.len() == 0u64
+
+    let sample_fs = shader_reflect.parse_spirv(spv_to_bytes(SPV_SAMPLE_FS))?
+    assert sample_fs.entry_points.len() == 1u64
+    let sample_fs_ep = sample_fs.entry_points[0u64]
+    assert sample_fs_ep.name == "main" && sample_fs_ep.execution_model == 4u32 && sample_fs_ep.id == 4u32
+    assert !sample_fs_ep.has_local_size && sample_fs_ep.local_size[0] == 1u32 && sample_fs_ep.local_size[1] == 1u32 && sample_fs_ep.local_size[2] == 1u32
+    assert !sample_fs.has_push_constants && sample_fs.bindings.len() == 2u64
+    assert core_binding_is(sample_fs.bindings[0u64], 12u32, 0u32, 1u32, .SampledImage, false)
+    assert core_binding_is(sample_fs.bindings[1u64], 16u32, 0u32, 2u32, .Sampler, false)
+}
+
+test "shader_reflect extracts and validates all MSL fixtures with exact entries and stages" {
+    let vec_entries = shader_reflect.extract_msl_entries(MSL_VEC_ADD)
+    assert vec_entries.len() == 1u64
+    assert vec_entries[0u64].name == "cs_main" && vec_entries[0u64].stage.bits == 4u32
+    shader_reflect.validate_msl(MSL_VEC_ADD, "cs_main", shader_reflect.StageMask.compute())?
+
+    let atomic_entries = shader_reflect.extract_msl_entries(MSL_ATOMIC_SUM)
+    assert atomic_entries.len() == 1u64
+    assert atomic_entries[0u64].name == "cs_main" && atomic_entries[0u64].stage.bits == 4u32
+    shader_reflect.validate_msl(MSL_ATOMIC_SUM, "cs_main", shader_reflect.StageMask.compute())?
+
+    let push_entries = shader_reflect.extract_msl_entries(MSL_PUSH_SCALE)
+    assert push_entries.len() == 1u64
+    assert push_entries[0u64].name == "cs_main" && push_entries[0u64].stage.bits == 4u32
+    shader_reflect.validate_msl(MSL_PUSH_SCALE, "cs_main", shader_reflect.StageMask.compute())?
+
+    let storage_entries = shader_reflect.extract_msl_entries(MSL_STORAGE_TEX)
+    assert storage_entries.len() == 1u64
+    assert storage_entries[0u64].name == "cs_main" && storage_entries[0u64].stage.bits == 4u32
+    shader_reflect.validate_msl(MSL_STORAGE_TEX, "cs_main", shader_reflect.StageMask.compute())?
+
+    let quad_entries = shader_reflect.extract_msl_entries(MSL_QUAD)
+    assert quad_entries.len() == 2u64
+    assert quad_entries[0u64].name == "vs_main" && quad_entries[0u64].stage.bits == 1u32
+    assert quad_entries[1u64].name == "fs_main" && quad_entries[1u64].stage.bits == 2u32
+    shader_reflect.validate_msl(MSL_QUAD, "vs_main", shader_reflect.StageMask.vertex())?
+    shader_reflect.validate_msl(MSL_QUAD, "fs_main", shader_reflect.StageMask.fragment())?
+
+    let mrt_entries = shader_reflect.extract_msl_entries(MSL_MRT)
+    assert mrt_entries.len() == 2u64
+    assert mrt_entries[0u64].name == "vs_main" && mrt_entries[0u64].stage.bits == 1u32
+    assert mrt_entries[1u64].name == "fs_main" && mrt_entries[1u64].stage.bits == 2u32
+    shader_reflect.validate_msl(MSL_MRT, "vs_main", shader_reflect.StageMask.vertex())?
+    shader_reflect.validate_msl(MSL_MRT, "fs_main", shader_reflect.StageMask.fragment())?
+
+    let sample_entries = shader_reflect.extract_msl_entries(MSL_SAMPLE)
+    assert sample_entries.len() == 2u64
+    assert sample_entries[0u64].name == "vs_main" && sample_entries[0u64].stage.bits == 1u32
+    assert sample_entries[1u64].name == "fs_main" && sample_entries[1u64].stage.bits == 2u32
+    shader_reflect.validate_msl(MSL_SAMPLE, "vs_main", shader_reflect.StageMask.vertex())?
+    shader_reflect.validate_msl(MSL_SAMPLE, "fs_main", shader_reflect.StageMask.fragment())?
+}
+
+test "is_d3d12_supported reports availability for the current target" {
+    if std.os.target() is .Windows {
+        assert is_d3d12_supported()
+    } else {
+        assert !is_d3d12_supported()
+    }
+}
+
+test "default_backend selects the native backend for the current target" {
+    if std.os.target() is .MacOs {
+        assert default_backend() is .Some(.Metal)
+    } else if std.os.target() is .Linux || std.os.target() is .Windows {
+        assert default_backend() is .Some(.Vulkan)
+    } else {
+        assert default_backend() is .None
+    }
+}
+
+@target(os: "windows")
+test "d3d12 loads from System32 and resolves D3D12CreateDevice" {
+    let module: Option<D3d12Module> = provide { D3d12LoaderSys } {
+        D3d12LoaderSys.load_library_ex_a(c"d3d12.dll", .None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    }
+    let .Some(loaded) = module else { assert false; return }
+    let proc_opt: Option<D3d12Module> = provide { D3d12LoaderSys } {
+        D3d12LoaderSys.get_proc_address(.Some(loaded), c"D3D12CreateDevice")
+    }
+    let _ = provide { D3d12LoaderSys } { D3d12LoaderSys.free_library(.Some(loaded)) }
+    assert proc_opt is .Some
+}

@@ -1,0 +1,161 @@
+/// Windows D3D12 availability probe, COM vtable slot indices, and DXGI format mapping.
+///
+/// The `@target(os: "windows")` loader service keeps every Win32 import out of Linux, macOS, and
+/// WASM builds; the Windows-only loader probe in `core_tests.blood` loads
+/// `%SystemRoot%\System32\d3d12.dll` with `LoadLibraryExA(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` and
+/// resolves `D3D12CreateDevice`.
+///
+/// Current runtime note: Windows execution in `gpu_runtime.Native` uses Vulkan 1.3 through
+/// `vulkan-1.dll`. The D3D12 runtime execution path is not wired yet and is untested while
+/// Windows hardware is offline; this file supplies only the target availability probe, COM
+/// vtable indices, and DXGI format mapping.
+namespace gpu_runtime
+
+/// `LoadLibraryExA` / `LoadLibraryExW` flag restricting DLL lookup to `%SystemRoot%\System32`.
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800u32
+
+/// Opaque Win32 module handle returned by `LoadLibraryExA` (always non-null when wrapped in `Some`).
+@derive(Copy)
+@repr(transparent)
+pub struct D3d12Module {
+    priv raw: u64
+}
+
+/// Win32 dynamic loader entry points used by the D3D12 probe. Every call site must be
+/// `@target(os: "windows")` or branch directly on `std.os.target() is .Windows` so other targets
+/// prune all three imports.
+@target(os: "windows")
+pub shareable extern service D3d12LoaderSys {
+    priv fn load_library_ex_a(name: std.ffi.CStr, reserved: Option<D3d12Module>, flags: u32) -> Option<D3d12Module> = "LoadLibraryExA";
+    priv fn get_proc_address(module: Option<D3d12Module>, name: std.ffi.CStr) -> Option<D3d12Module> = "GetProcAddress";
+    priv fn free_library(module: Option<D3d12Module>) -> i32 = "FreeLibrary";
+}
+
+/// COM vtable slot indices (`offsetof / sizeof(void *)`) for the interfaces the D3D12 loader
+/// skeleton resolves. Inherited methods are already folded into each index: `IUnknown` owns
+/// slots 0-2, `ID3D12Object` 3-6, `ID3D12Device` 7-42, and `IDXGIFactory4` extends
+/// `IDXGIObject` (3-5), `IDXGIFactory` (6-10), `IDXGIFactory1` (11-12), `IDXGIFactory2`
+/// (13-23), and `IDXGIFactory3` (24).
+@derive(Copy)
+pub struct D3d12ComVtable {}
+
+// IUnknown
+pub const D3d12ComVtable.IUNKNOWN_QUERY_INTERFACE: u32 = 0u32
+pub const D3d12ComVtable.IUNKNOWN_ADD_REF: u32 = 1u32
+pub const D3d12ComVtable.IUNKNOWN_RELEASE: u32 = 2u32
+
+// ID3D12Object
+pub const D3d12ComVtable.ID3D12_OBJECT_GET_PRIVATE_DATA: u32 = 3u32
+pub const D3d12ComVtable.ID3D12_OBJECT_SET_PRIVATE_DATA: u32 = 4u32
+pub const D3d12ComVtable.ID3D12_OBJECT_SET_PRIVATE_DATA_INTERFACE: u32 = 5u32
+pub const D3d12ComVtable.ID3D12_OBJECT_SET_NAME: u32 = 6u32
+
+// ID3D12Device
+pub const D3d12ComVtable.ID3D12_DEVICE_GET_NODE_COUNT: u32 = 7u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_COMMAND_QUEUE: u32 = 8u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_COMMAND_ALLOCATOR: u32 = 9u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_GRAPHICS_PIPELINE_STATE: u32 = 10u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_COMPUTE_PIPELINE_STATE: u32 = 11u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_COMMAND_LIST: u32 = 12u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CHECK_FEATURE_SUPPORT: u32 = 13u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_DESCRIPTOR_HEAP: u32 = 14u32
+pub const D3d12ComVtable.ID3D12_DEVICE_GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE: u32 = 15u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_ROOT_SIGNATURE: u32 = 16u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_CONSTANT_BUFFER_VIEW: u32 = 17u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_SHADER_RESOURCE_VIEW: u32 = 18u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_UNORDERED_ACCESS_VIEW: u32 = 19u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_RENDER_TARGET_VIEW: u32 = 20u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_DEPTH_STENCIL_VIEW: u32 = 21u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_SAMPLER: u32 = 22u32
+pub const D3d12ComVtable.ID3D12_DEVICE_COPY_DESCRIPTORS: u32 = 23u32
+pub const D3d12ComVtable.ID3D12_DEVICE_COPY_DESCRIPTORS_SIMPLE: u32 = 24u32
+pub const D3d12ComVtable.ID3D12_DEVICE_GET_RESOURCE_ALLOCATION_INFO: u32 = 25u32
+pub const D3d12ComVtable.ID3D12_DEVICE_GET_CUSTOM_HEAP_PROPERTIES: u32 = 26u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_COMMITTED_RESOURCE: u32 = 27u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_HEAP: u32 = 28u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_PLACED_RESOURCE: u32 = 29u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_RESERVED_RESOURCE: u32 = 30u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_SHARED_HANDLE: u32 = 31u32
+pub const D3d12ComVtable.ID3D12_DEVICE_OPEN_SHARED_HANDLE: u32 = 32u32
+pub const D3d12ComVtable.ID3D12_DEVICE_OPEN_SHARED_HANDLE_BY_NAME: u32 = 33u32
+pub const D3d12ComVtable.ID3D12_DEVICE_MAKE_RESIDENT: u32 = 34u32
+pub const D3d12ComVtable.ID3D12_DEVICE_EVICT: u32 = 35u32
+pub const D3d12ComVtable.ID3D12_DEVICE_GET_DEVICE_REMOVED_REASON: u32 = 36u32
+pub const D3d12ComVtable.ID3D12_DEVICE_GET_COPYABLE_FOOTPRINTS: u32 = 37u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_QUERY_HEAP: u32 = 38u32
+pub const D3d12ComVtable.ID3D12_DEVICE_SET_STABLE_POWER_STATE: u32 = 39u32
+pub const D3d12ComVtable.ID3D12_DEVICE_CREATE_COMMAND_SIGNATURE: u32 = 40u32
+pub const D3d12ComVtable.ID3D12_DEVICE_GET_RESOURCE_TILING: u32 = 41u32
+pub const D3d12ComVtable.ID3D12_DEVICE_GET_ADAPTER_LUID: u32 = 42u32
+
+// IDXGIObject / IDXGIFactory / IDXGIFactory1 / IDXGIFactory2 / IDXGIFactory3 / IDXGIFactory4
+pub const D3d12ComVtable.DXGI_OBJECT_SET_PRIVATE_DATA: u32 = 3u32
+pub const D3d12ComVtable.DXGI_OBJECT_SET_PRIVATE_DATA_INTERFACE: u32 = 4u32
+pub const D3d12ComVtable.DXGI_OBJECT_GET_PARENT: u32 = 5u32
+pub const D3d12ComVtable.DXGI_FACTORY_ENUM_ADAPTERS: u32 = 6u32
+pub const D3d12ComVtable.DXGI_FACTORY_MAKE_WINDOW_ASSOCIATION: u32 = 7u32
+pub const D3d12ComVtable.DXGI_FACTORY_GET_WINDOW_ASSOCIATION: u32 = 8u32
+pub const D3d12ComVtable.DXGI_FACTORY_CREATE_SWAP_CHAIN: u32 = 9u32
+pub const D3d12ComVtable.DXGI_FACTORY_CREATE_SOFTWARE_ADAPTER: u32 = 10u32
+pub const D3d12ComVtable.DXGI_FACTORY1_ENUM_ADAPTERS1: u32 = 11u32
+pub const D3d12ComVtable.DXGI_FACTORY1_IS_CURRENT: u32 = 12u32
+pub const D3d12ComVtable.DXGI_FACTORY2_IS_WINDOWED_STEREO_ENABLED: u32 = 13u32
+pub const D3d12ComVtable.DXGI_FACTORY2_CREATE_SWAP_CHAIN_FOR_HWND: u32 = 14u32
+pub const D3d12ComVtable.DXGI_FACTORY2_CREATE_SWAP_CHAIN_FOR_CORE_WINDOW: u32 = 15u32
+pub const D3d12ComVtable.DXGI_FACTORY2_GET_SHARED_RESOURCE_ADAPTER_LUID: u32 = 16u32
+pub const D3d12ComVtable.DXGI_FACTORY2_REGISTER_STEREO_STATUS_WINDOW: u32 = 17u32
+pub const D3d12ComVtable.DXGI_FACTORY2_REGISTER_STEREO_STATUS_EVENT: u32 = 18u32
+pub const D3d12ComVtable.DXGI_FACTORY2_UNREGISTER_STEREO_STATUS: u32 = 19u32
+pub const D3d12ComVtable.DXGI_FACTORY2_REGISTER_OCCLUSION_STATUS_WINDOW: u32 = 20u32
+pub const D3d12ComVtable.DXGI_FACTORY2_REGISTER_OCCLUSION_STATUS_EVENT: u32 = 21u32
+pub const D3d12ComVtable.DXGI_FACTORY2_UNREGISTER_OCCLUSION_STATUS: u32 = 22u32
+pub const D3d12ComVtable.DXGI_FACTORY2_CREATE_SWAP_CHAIN_FOR_COMPOSITION: u32 = 23u32
+pub const D3d12ComVtable.DXGI_FACTORY3_GET_CREATION_FLAGS: u32 = 24u32
+pub const D3d12ComVtable.DXGI_FACTORY4_ENUM_ADAPTER_BY_LUID: u32 = 25u32
+pub const D3d12ComVtable.DXGI_FACTORY4_ENUM_WARP_ADAPTER: u32 = 26u32
+
+/// Maps every [[gpu.TextureFormat]] variant to its DXGI_FORMAT value. `Stencil8` has no
+/// stencil-only DXGI format, so it maps to `DXGI_FORMAT_D24_UNORM_S8_UINT` (45); depth formats
+/// map to their typed `DXGI_FORMAT_D*` depth/stencil formats.
+pub fn d3d12_format_for(f: gpu.TextureFormat) -> u32 {
+    match f {
+        .R8Unorm => 61u32 // DXGI_FORMAT_R8_UNORM
+        .Rg8Uint => 50u32 // DXGI_FORMAT_R8G8_UINT
+        .R16Float => 54u32 // DXGI_FORMAT_R16_FLOAT
+        .Rgba8Unorm => 28u32 // DXGI_FORMAT_R8G8B8A8_UNORM
+        .Rgba8UnormSrgb => 29u32 // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        .Bgra8Unorm => 87u32 // DXGI_FORMAT_B8G8R8A8_UNORM
+        .Bgra8UnormSrgb => 91u32 // DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        .Rgba16Float => 10u32 // DXGI_FORMAT_R16G16B16A16_FLOAT
+        .Rgba32Float => 2u32 // DXGI_FORMAT_R32G32B32A32_FLOAT
+        .Depth32Float => 40u32 // DXGI_FORMAT_D32_FLOAT
+        .Rg8Unorm => 49u32 // DXGI_FORMAT_R8G8_UNORM
+        .R16Uint => 57u32 // DXGI_FORMAT_R16_UINT
+        .Rg16Float => 34u32 // DXGI_FORMAT_R16G16_FLOAT
+        .Rgba16Uint => 12u32 // DXGI_FORMAT_R16G16B16A16_UINT
+        .R32Float => 41u32 // DXGI_FORMAT_R32_FLOAT
+        .R32Uint => 42u32 // DXGI_FORMAT_R32_UINT
+        .R32Sint => 43u32 // DXGI_FORMAT_R32_SINT
+        .Rg32Float => 16u32 // DXGI_FORMAT_R32G32_FLOAT
+        .Rg32Uint => 17u32 // DXGI_FORMAT_R32G32_UINT
+        .Rgba32Uint => 3u32 // DXGI_FORMAT_R32G32B32A32_UINT
+        .Rgb10A2Unorm => 24u32 // DXGI_FORMAT_R10G10B10A2_UNORM
+        .Rg11B10Float => 26u32 // DXGI_FORMAT_R11G11B10_FLOAT
+        .Depth16Unorm => 55u32 // DXGI_FORMAT_D16_UNORM
+        .Stencil8 => 45u32 // DXGI_FORMAT_D24_UNORM_S8_UINT
+        .Depth32FloatStencil8 => 20u32 // DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+    }
+}
+
+/// Reports whether the Windows D3D12 backend is selectable for the current target: returns `false`
+/// on Linux, macOS, and WASM, and `true` on Windows where `d3d12.dll` ships as an OS component.
+/// This is a target availability probe only, not a device creation attempt; the Windows-only
+/// loader test in `core_tests.blood` verifies `LoadLibraryExA(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`
+/// resolution.
+/// Current runtime note: Windows execution in `gpu_runtime.Native` uses Vulkan 1.3 through
+/// `vulkan-1.dll`; the D3D12 execution path is untested and not yet wired while Windows hardware
+/// is offline.
+pub fn is_d3d12_supported() -> bool {
+    if !(std.os.target() is .Windows) { return false }
+    true
+}

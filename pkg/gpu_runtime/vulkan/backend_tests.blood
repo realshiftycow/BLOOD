@@ -1,0 +1,560 @@
+/// Vulkan submission and WSI lifetime checks. The headless surface case also runs on Mesa lavapipe.
+namespace gpu_runtime
+
+@tag("gpu")
+@target(os: "linux")
+test "Vulkan failed replay leaves image layouts unchanged" {
+    let required = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    provide { std.Unsafe } {
+        provide { VkSys } {
+            let issuer = gpu.Issuer.mint()
+            let store = vk_store_new(issuer)
+            defer store.release_mutex()
+            defer vk_store_shutdown(store)
+            let available = store.with_mutex { mut st => st.available }
+            if !available {
+                assert !required
+                return
+            }
+            let tex = vk_op_create_texture(store, issuer, gpu.TextureDesc {
+                width: 8u32, height: 8u32, format: .Rgba8Unorm,
+                usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+            })?
+            defer vk_op_destroy_texture(store, issuer, move tex)
+            let .Some(raw) = gpu.peek_texture(issuer, tex) else { fail gpu.Error.InvalidHandle }
+            let group = vk_op_build_bind_group(store, issuer, vk_op_begin_bind_group(store, issuer)?)?
+            defer vk_op_destroy_bind_group(store, issuer, move group)
+            let enc = vk_op_begin_encoder(store, issuer)?
+            let draw = vk_op_begin_render(store, issuer, move enc, tex, .Clear, .Store, gpu.ClearColor {})?
+            let pass = vk_op_begin_compute(store, issuer, vk_op_end_render(store, issuer, move draw)?)?
+            // A set without a pipeline fails replay after the attachment's layout transition.
+            let recorded = try vk_op_set_compute_bind_group(store, issuer, mut pass, 0u32, group)
+            let cmd = vk_op_finish(store, issuer, vk_op_end_compute(store, issuer, move pass)?)?
+            let submitted = try vk_op_submit(store, issuer, move cmd)
+            assert recorded.is_ok()
+            assert submitted is .Err(.SubmitFailed)
+            let layout = store.with_mutex { mut st => st.resources[raw - 1u64].current_layout }
+            assert layout == VK_IMAGE_LAYOUT_UNDEFINED
+            let retry = vk_op_begin_encoder(store, issuer)?
+            let ok = vk_op_begin_render(store, issuer, move retry, tex, .Clear, .Store, gpu.ClearColor {})?
+            let ready = vk_op_finish(store, issuer, vk_op_end_render(store, issuer, move ok)?)?
+            let fence = vk_op_submit(store, issuer, move ready)?
+            vk_op_wait_fence(store, issuer, fence)?
+            let committed = store.with_mutex { mut st => st.resources[raw - 1u64].current_layout }
+            assert committed == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "Vulkan surface creation rejects null handles and unsupported platforms" {
+    let required = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let vk_ok = provide { std.Unsafe } {
+        provide { gpu_runtime.VkSys } {
+            gpu_runtime.is_vulkan_available()
+        }
+    }
+    if !vk_ok {
+        if required { assert false }
+        return
+    }
+    let cfg = gpu.SurfaceConfig {
+        width: 8u32, height: 8u32, format: .Bgra8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+    }
+    provide { std.Unsafe } {
+        provide { gpu_runtime.Vulkan } {
+            let wayland = try {
+                let s = gpu.Swapchain.create_surface(.Wayland { display: 0u64, surface: 0u64 }, cfg)?
+                gpu.Swapchain.destroy_surface(move s)
+                false
+            } catch { e => e is .InvalidHandle }
+            assert wayland
+            let xcb = try {
+                let s = gpu.Swapchain.create_surface(.Xcb { connection: 0u64, window: 0u32 }, cfg)?
+                gpu.Swapchain.destroy_surface(move s)
+                false
+            } catch { e => e is .InvalidHandle }
+            assert xcb
+            let win32_null = try {
+                let s = gpu.Swapchain.create_surface(.Win32 { hwnd: 0u64, hinstance: 0u64 }, cfg)?
+                gpu.Swapchain.destroy_surface(move s)
+                false
+            } catch { e => e is .InvalidHandle }
+            assert win32_null
+            let win32_linux = try {
+                let s = gpu.Swapchain.create_surface(.Win32 { hwnd: 1u64, hinstance: 0u64 }, cfg)?
+                gpu.Swapchain.destroy_surface(move s)
+                false
+            } catch { e => e is .Unsupported }
+            assert win32_linux
+            let metal = try {
+                let s = gpu.Swapchain.create_surface(.MetalLayer { ptr: 1u64 }, cfg)?
+                gpu.Swapchain.destroy_surface(move s)
+                false
+            } catch { e => e is .Unsupported }
+            assert metal
+        }
+    }
+}
+
+priv extern service HeadlessSurface {
+    @indirect priv fn create(fp: u64, instance: u64, @ptr info: [u64], allocator: u64, mut surface: u64) -> i32
+}
+
+priv fn create_headless_surface(
+    store: Shared<Mutex<VulkanState>>, issuer: gpu.Issuer, config: gpu.SurfaceConfig,
+) -> gpu.Surface needs { VkSys, HeadlessSurface } fails { gpu.Error } {
+    let surface = store.with_mutex { mut st =>
+        let fp = vk_instance_lookup(st.api.get_instance_proc_addr, st.instance, c"vkCreateHeadlessSurfaceEXT")
+        if fp == 0u64 { fail .Unsupported }
+        // VkHeadlessSurfaceCreateInfoEXT: sType + padding, null pNext, flags + padding.
+        let info = [1000256000u64, 0u64, 0u64]
+        let raw = 0u64
+        if HeadlessSurface.create(fp, st.instance, info, 0u64, mut raw) != VK_SUCCESS { fail .SurfaceLost }
+        raw
+    }
+    errdefer store.with_mutex { mut st =>
+        VkSys.destroy_surface_khr(st.api.destroy_surface_khr, st.instance, surface, 0u64)
+    }
+    vk_op_create_surface(store, issuer, .VulkanSurface { handle: surface }, config)?
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "Vulkan headless surface preserves acquisitions and swapchain lifetimes" {
+    let required = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    provide { std.Unsafe } {
+        provide { VkSys, HeadlessSurface } {
+            let issuer = gpu.Issuer.mint()
+            let extensions = [c"VK_KHR_surface".as_ptr(), c"VK_EXT_headless_surface".as_ptr()]
+            let st = vk_blank_state(issuer)
+            let available = vk_try_init(mut st, extensions)
+            let supported = st.has_swapchain
+            let store = Shared.new_mutex(move st)
+            defer store.release_mutex()
+            defer vk_store_shutdown(store)
+            assert available || !required
+            // Without VK_EXT_headless_surface, initialization falls back to an offscreen device.
+            if !available || !supported { return }
+            let cfg = gpu.SurfaceConfig {
+                width: 8u32, height: 8u32, format: .Bgra8Unorm,
+                usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+            }
+            // Multi-ICD loaders expose VK_EXT_headless_surface when any ICD supports it, even if the selected GPU does not.
+            let a = create_headless_surface(store, issuer, cfg) catch { e => {
+                if e is .Unsupported { return }
+                fail e
+            } }
+            defer vk_op_destroy_surface(store, issuer, move a)
+            let b = create_headless_surface(store, issuer, cfg)?
+            defer vk_op_destroy_surface(store, issuer, move b)
+            let formats = store.with_mutex { mut state =>
+                assert state.surfaces[0].owns_surface
+                vk_surface_values(state, state.surfaces[0].surface, state.api.get_physical_device_surface_formats_khr, 2u64)?
+            }
+            if !formats.contains(VK_FORMAT_R32_UINT) {
+                let bad = cfg
+                bad.format = .R32Uint
+                assert (try vk_op_configure_surface(store, issuer, mut a, bad)) is .Err(.Unsupported)
+            }
+            let first = vk_op_acquire_texture(store, issuer, mut a)?
+            let busy = try vk_op_configure_surface(store, issuer, mut a, cfg)
+            let wrong = try vk_op_present_texture(store, issuer, mut b, move first)
+            assert busy is .Err(.InvalidUsage)
+            assert wrong is .Err(.InvalidUsage)
+            let count = store.with_mutex { mut state => state.surfaces[0].images.len() }
+            for i in 0..count + 1u64 {
+                let next = vk_op_acquire_texture(store, issuer, mut a)?
+                vk_op_destroy_texture(store, issuer, move next)
+            }
+            let again = vk_op_acquire_texture(store, issuer, mut a)?
+            vk_op_present_texture(store, issuer, mut a, move again)?
+
+            let wide = cfg
+            wide.width = 65536u32
+            vk_op_configure_surface(store, issuer, mut a, wide)?
+            let resized = vk_op_acquire_texture(store, issuer, mut a)?
+            let width = resized.width()
+            vk_op_present_texture(store, issuer, mut a, move resized)?
+            let caps = store.with_mutex { mut state =>
+                let limits = [0u32; 16]
+                let rc = VkSys.get_physical_device_surface_capabilities_khr(
+                    state.api.get_physical_device_surface_capabilities_khr, state.physical, state.surfaces[0].surface, mut limits,
+                )
+                assert rc == VK_SUCCESS
+                limits
+            }
+            assert width >= caps[4] && width <= caps[6]
+            if caps[2] != std.u32.MAX { assert width == caps[2] }
+
+            let surface = create_headless_surface(store, issuer, cfg)?
+            let old = vk_op_acquire_texture(store, issuer, mut surface) catch { e => {
+                vk_op_destroy_surface(store, issuer, move surface)
+                fail e
+            } }
+            vk_op_destroy_surface(store, issuer, move surface)
+            let fresh = vk_op_acquire_texture(store, issuer, mut b) catch { e => {
+                vk_op_destroy_texture(store, issuer, move old)
+                fail e
+            } }
+            vk_op_destroy_texture(store, issuer, move old)
+            vk_op_present_texture(store, issuer, mut b, move fresh)?
+
+            // Closing a surface cannot release image views still used by a submitted clear.
+            let pending = create_headless_surface(store, issuer, cfg)?
+            let handle = gpu.peek_surface(issuer, pending) ?? 0u64
+            let fence = {
+                defer vk_op_destroy_surface(store, issuer, move pending)
+                let target = vk_op_acquire_texture(store, issuer, mut pending)?
+                defer vk_op_destroy_texture(store, issuer, move target)
+                let enc = vk_op_begin_encoder(store, issuer)?
+                let pass = vk_op_begin_render(store, issuer, move enc, target, .Clear, .Store, gpu.ClearColor {})?
+                let cmd = vk_op_finish(store, issuer, vk_op_end_render(store, issuer, move pass)?)?
+                vk_op_submit(store, issuer, move cmd)?
+            }
+            vk_op_wait_fence(store, issuer, fence)?
+            let released = store.with_mutex { mut state => state.surfaces[handle - 1u64].surface == 0u64 }
+            assert released
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "vulkan: fence_gpu_time_ns reports per-submission duration without high-water clamping" {
+    let required = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe } {
+        provide { VkSys } { is_vulkan_available() }
+    }
+    if !ok {
+        if required { assert false }
+        return
+    }
+    provide { std.Unsafe } {
+        provide { Vulkan } {
+            if !gpu.Gpu.capabilities().supports_timestamps { return }
+            let big_size: u64 = 64u64 * 1024u64 * 1024u64
+            let big = gpu.Gpu.create_buffer(gpu.BufferDesc {
+                size: big_size
+                usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+                memory: .DevicePrivate
+            })?
+            defer gpu.Gpu.destroy_buffer(move big)
+            // Heavy submission: repeated 64 MiB fills.
+            let e_heavy = gpu.Gpu.begin_encoder()?
+            let hr: Result<(), gpu.Error> = try {
+                for i in 0..8u32 {
+                    gpu.Gpu.fill_buffer(mut e_heavy, big, 0u64, big_size, i)?
+                    gpu.Gpu.barrier(mut e_heavy, .Buffers)?
+                }
+                .Ok(())
+            } catch { e => .Err(e) }
+            if hr is .Err(e) { gpu.Gpu.discard_encoder(move e_heavy); fail e }
+            let f_heavy = gpu.Gpu.submit(gpu.Gpu.finish(move e_heavy)?)?
+
+            // Tiny submission immediately after: 16-byte fill must report a shorter duration.
+            let e_tiny = gpu.Gpu.begin_encoder()?
+            let tr: Result<(), gpu.Error> = try {
+                gpu.Gpu.fill_buffer(mut e_tiny, big, 0u64, 16u64, 0u32)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            if tr is .Err(e) { gpu.Gpu.discard_encoder(move e_tiny); fail e }
+            let f_tiny = gpu.Gpu.submit(gpu.Gpu.finish(move e_tiny)?)?
+            gpu.Gpu.wait_fence(f_heavy)?
+            let .Some(t_heavy) = gpu.Gpu.fence_gpu_time_ns(f_heavy) else { assert false; return }
+            gpu.Gpu.wait_fence(f_tiny)?
+            let .Some(t_tiny) = gpu.Gpu.fence_gpu_time_ns(f_tiny) else { assert false; return }
+            assert t_tiny < t_heavy
+            assert gpu.Gpu.fence_gpu_time_ns(f_heavy) == .Some(t_heavy)
+        }
+    }
+}
+
+test "vulkan: fence durations handle counter wrap and unavailable timing" {
+    assert vk_fence_duration_ns(0xffff_fffe, 3, 32, 2.0) == .Some(10)
+    assert vk_fence_duration_ns(std.u64.MAX, 1, 64, 0.5) == .Some(1)
+    assert vk_fence_duration_ns(1, 2, 0, 1.0) is .None
+    assert vk_fence_duration_ns(1, 2, 32, 0.0) is .None
+    assert vk_fence_duration_ns(1, 2, 32, std.f64.NAN) is .None
+}
+
+test "Vulkan chooses pure VRAM, cached system readback, then coherent fallback" {
+    let st = vk_blank_state(gpu.Issuer.mint())
+    st.mem_type_count = 7u32
+    st.mem_types[0] = 7u32
+    st.mem_types[1] = 1u32 | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD
+    st.mem_types[2] = 14u32 | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD
+    st.mem_types[3] = 6u32
+    st.mem_types[4] = 15u32
+    st.mem_types[5] = 14u32
+    st.mem_types[6] = 1u32
+    assert vk_device_memory_type(st, 127u32) == .Some(6u32)
+    assert vk_device_memory_type(st, 63u32) == .Some(0u32)
+    assert vk_device_memory_type(st, 8u32) == .Some(3u32)
+    assert vk_host_memory_type(st, 127u32) == .Some(5u32)
+    assert vk_host_memory_type(st, 9u32) == .Some(3u32)
+    assert vk_host_memory_type(st, 1u32) == .Some(0u32)
+    assert vk_host_memory_type(st, 6u32) is .None
+    assert vk_device_memory_type(st, 6u32) is .None
+    assert vk_transient_memory_type(st, 6u32) is .None
+}
+
+test "Vulkan shader words align sliced SPIR-V and remove only NVIDIA DontInline" {
+    let bytes: Vec<u8> = [0u8]
+    bytes.push_bytes(spv_to_bytes(SPV_VEC_ADD))
+    let i = 5u64
+    while i < SPV_VEC_ADD.len() && (SPV_VEC_ADD[i] & 0xffffu32) != 54u32 {
+        i += (SPV_VEC_ADD[i] >> 16u32).to_u64()
+    }
+    assert i + 4u64 < SPV_VEC_ADD.len()
+    let control = i + 3u64
+    bytes.put_u32_le(1u64 + control * 4u64, 6u32)
+    let input = bytes[1u64..bytes.len()]
+    let .Some(nv) = vk_shader_words(input, 0x10deu32) else { assert false; return }
+    let .Some(other) = vk_shader_words(input, 0x1002u32) else { assert false; return }
+    assert nv.len() == SPV_VEC_ADD.len() && other.len() == nv.len()
+    for k in 0..nv.len() {
+        if k == control {
+            assert nv[k] == 4u32 && other[k] == 6u32
+        } else {
+            assert nv[k] == SPV_VEC_ADD[k] && other[k] == nv[k]
+        }
+    }
+    assert (try shader_reflect.parse_spirv(spv_to_bytes(nv.view_of()))) is .Ok(_)
+    assert vk_shader_words(bytes.view_of(), 0x10deu32) is .None
+    assert vk_shader_words(input[0u64..24u64], 0x10deu32) is .None
+}
+
+test "Vulkan memory allocation count, allocation size and buffer size are independent" {
+    let st = vk_blank_state(gpu.Issuer.mint())
+    st.max_memory_allocations = 2u32
+    st.max_buffer_size = 0x1_0000_0000u64
+    st.max_allocation_size = 0x2_0000_0000u64
+    st.live_allocations = 1u32
+    assert !vk_buffer_size_ok(st, 0u64)
+    assert vk_buffer_size_ok(st, st.max_buffer_size)
+    assert !vk_buffer_size_ok(st, st.max_buffer_size + 1u64)
+    assert vk_allocation_ok(st, st.max_allocation_size)
+    assert !vk_allocation_ok(st, st.max_allocation_size + 1u64)
+    st.live_allocations += 1u32
+    assert !vk_allocation_ok(st, 1u64)
+}
+
+test "Vulkan flight compaction keeps active leases and recent durations" {
+    let issuer = gpu.Issuer.mint()
+    let st = vk_blank_state(issuer)
+    for i in 1u64..200u64 {
+        let fence = issuer.mint_fence(st.device_gen, i)
+        st.flights.push(VkFlight {
+            fence, staging: (0u64, 0u64, 0u64), cleaned: i != 2u64,
+            completed: i != 2u64, time_ns: .Some(i),
+        })
+        vk_prune_flights(mut st)
+    }
+    assert st.flights.len() == FENCE_HISTORY + 1u64
+    assert vk_find_flight(st, issuer.mint_fence(st.device_gen, 2u64)) == .Some(0u64)
+    assert vk_pruned(st, issuer.mint_fence(st.device_gen, 1u64))
+    assert !vk_pruned(st, issuer.mint_fence(st.device_gen + 1u64, 1u64))
+    for i in 1u64..st.flights.len() {
+        let f = st.flights[i]
+        assert f.time_ns == .Some(f.fence.serial())
+        assert f.fence.serial() == 199u64 - FENCE_HISTORY + i
+    }
+}
+
+test "Vulkan query availability tracks individual slots across mask words" {
+    let q = vk_blank_resource()
+    q.query_count = 130u32
+    q.written = Vec.filled<u64>(3u64, 0u64)
+    assert !queries_written(q.written, 0u32, 1u32)
+    mark_query(mut q.written, 63u32)
+    mark_query(mut q.written, 65u32)
+    assert !queries_written(q.written, 63u32, 3u32)
+    mark_query(mut q.written, 64u32)
+    assert queries_written(q.written, 63u32, 3u32)
+    assert !queries_written(q.written, 63u32, 4u32)
+    assert !queries_written(q.written, 129u32, 2u32)
+}
+
+test "Vulkan polls never latch timeout, successful waits recover, device loss is final" {
+    let st = vk_blank_state(gpu.Issuer.mint())
+    st.available = true
+    vk_note_result(mut st, VK_TIMEOUT, false)
+    assert !st.timed_out && !st.device_lost
+    vk_note_result(mut st, VK_TIMEOUT, true)
+    vk_note_result(mut st, VK_NOT_READY, false)
+    assert st.timed_out && st.available && !st.device_lost
+    vk_note_result(mut st, VK_SUCCESS, true)
+    assert !st.timed_out && st.available
+    vk_note_result(mut st, VK_ERROR_DEVICE_LOST, false)
+    vk_note_result(mut st, VK_SUCCESS, true)
+    assert st.device_lost && !st.available
+}
+
+test "Vulkan checks image dimensions, storage, filtering, samples and depth views" {
+    let st = vk_blank_state(gpu.Issuer.mint())
+    st.color_samples = 5u32
+    st.depth_samples = 3u32
+    st.stencil_samples = 1u32
+    assert vk_samples_ok(st, .Rgba8Unorm, 4u32)
+    assert !vk_samples_ok(st, .Rgba8Unorm, 2u32)
+    assert vk_samples_ok(st, .Depth32Float, 2u32)
+    assert !vk_samples_ok(st, .Depth32FloatStencil8, 2u32)
+    assert vk_view_aspect(.Depth32FloatStencil8) == VK_IMAGE_ASPECT_DEPTH_BIT
+    let storage = gpu.TextureUsage.from_bits(gpu.TEX_STORAGE)
+    assert !vk_format_ok(st, .Rg16Float, storage, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+    st.extended_storage = true
+    assert vk_format_ok(st, .Rg16Float, storage, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+    assert !vk_format_ok(st, .Rgba8Unorm, storage, 0u32)
+    assert vk_filter_ok([1u32, 0u32])
+    assert !vk_filter_ok([1u32, 2u32])
+    st.max_texture_1d = 4u32
+    st.max_texture_2d = 32u32
+    st.max_texture_3d = 8u32
+    st.max_texture_cube = 16u32
+    st.max_texture_layers = 6u32
+    let d = gpu.TextureDesc {
+        width: 8u32, height: 1u32, format: .Rgba8Unorm, usage: storage, dimension: .D1,
+    }
+    assert !vk_extent_ok(st, d)
+    d.dimension = .D2
+    assert vk_extent_ok(st, d)
+    d.dimension = .D3
+    d.depth_or_layers = 9u32
+    assert !vk_extent_ok(st, d)
+    d.dimension = .D2Array
+    assert !vk_extent_ok(st, d)
+    d.dimension = .Cube
+    d.depth_or_layers = 6u32
+    d.width = 32u32
+    d.height = 32u32
+    assert !vk_extent_ok(st, d)
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "Vulkan private staging, allocation pressure, and unwritten timestamp rejection" {
+    let required = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    provide { std.Unsafe } {
+        provide { VkSys } {
+            let issuer = gpu.Issuer.mint()
+            let store = vk_store_new(issuer)
+            defer store.release_mutex()
+            defer vk_store_shutdown(store)
+            if !(store.with_mutex { mut st => st.available }) {
+                assert !required
+                return
+            }
+            let desc = gpu.BufferDesc {
+                size: 16u64, memory: .DevicePrivate,
+                usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST),
+            }
+            let b = vk_op_create_buffer(store, issuer, desc)?
+            let .Some(raw) = gpu.peek_buffer(issuer, b) else {
+                vk_op_destroy_buffer(store, issuer, move b)
+                fail gpu.Error.InvalidHandle
+            }
+            {
+                errdefer vk_op_destroy_buffer(store, issuer, move b)
+                let cap = store.with_mutex { mut st =>
+                    assert st.live_allocations == 1u32
+                    assert st.resources[raw - 1u64].mapped == 0u64
+                    let cap = st.max_memory_allocations
+                    st.max_memory_allocations = 1u32
+                    cap
+                }
+                let refused = try {
+                    let extra = vk_op_create_buffer(store, issuer, desc)?
+                    vk_op_destroy_buffer(store, issuer, move extra)
+                    false
+                } catch { e => e is .OutOfMemory }
+                assert refused
+                store.with_mutex { mut st => st.max_memory_allocations = cap }
+                let bytes = [1u8, 2u8, 3u8, 4u8]
+                vk_op_write_buffer(store, issuer, mut b, 0u64, bytes)?
+                let out = [0u8; 4]
+                assert vk_op_read_buffer(store, issuer, b, 0u64, mut out)? == 4u64
+                assert core_bytes_eq(out, bytes)
+                if (store.with_mutex { mut st => st.supports_timestamps }) {
+                    let q = vk_op_create_query_set(store, issuer, .Timestamp, 2u32)?
+                    defer vk_op_destroy_query_set(store, issuer, move q)
+                    let e = vk_op_begin_encoder(store, issuer)?
+                    {
+                        errdefer vk_op_discard_encoder(store, issuer, move e)
+                        vk_op_write_timestamp(store, issuer, mut e, q, 0u32)?
+                        assert (try vk_op_resolve_query_set(store, issuer, mut e, q, 0u32, 2u32, b, 0u64)) is .Err(.InvalidUsage)
+                    }
+                    vk_op_discard_encoder(store, issuer, move e)
+                    let .Some(qraw) = gpu.peek_query_set(issuer, q) else { fail gpu.Error.InvalidHandle }
+                    let written = store.with_mutex { mut st =>
+                        queries_written(st.resources[qraw - 1u64].written, 0u32, 1u32)
+                    }
+                    assert !written
+                }
+            }
+            vk_op_destroy_buffer(store, issuer, move b)
+            store.with_mutex { mut st =>
+                assert st.live_allocations == 0u32
+                assert st.waiters == 0u64 && st.leases.in_flight() == 0u64
+            }
+        }
+    }
+}
+
+test "Vulkan failed waits retain pending commands and leases" {
+    for result in [VK_TIMEOUT, VK_ERROR_DEVICE_LOST] {
+        let st = vk_blank_state(gpu.Issuer.mint())
+        st.available = true
+        let .Some(id) = st.leases.bind(0u32, st.device_gen) else { assert false; return }
+        let .Ok(fence) = try st.leases.submit(st.device_gen, [id]) else { assert false; return }
+        st.flights.push(VkFlight {
+            fence, cmd: 1u64, fence_obj: 2u64, staging: (0u64, 0u64, 0u64),
+        })
+        let ticket = vk_pin_wait(mut st, 0u64)
+        assert st.waiters == 1u64 && ticket.object == 2u64
+        assert st.leases.retire(id)
+        assert !vk_finish_wait(mut st, 0u64, result)
+        assert !st.flights[0].cleaned && !st.flights[0].completed
+        assert st.flights[0].cmd == 1u64 && st.flights[0].fence_obj == 2u64
+        assert st.leases.in_flight() == 1u64 && st.leases.reclaim() is .None
+        assert st.device_lost == (result == VK_ERROR_DEVICE_LOST)
+        assert st.timed_out == (result == VK_TIMEOUT)
+    }
+}
+
+test "Vulkan dispatch, attachment and blend limits reject unsupported combinations" {
+    let st = vk_blank_state(gpu.Issuer.mint())
+    st.max_dispatch = [5u32, 7u32, 9u32]
+    assert vk_dispatch_ok(st, 5u32, 7u32, 9u32)
+    assert !vk_dispatch_ok(st, 6u32, 1u32, 1u32)
+    assert !vk_dispatch_ok(st, 1u32, 8u32, 1u32)
+    assert !vk_dispatch_ok(st, 1u32, 1u32, 10u32)
+    let plain = gpu.ColorTargetState { format: .Rgba8Unorm }
+    let blended = gpu.ColorTargetState { format: .Rgba8Unorm, blend: .Some(gpu.BlendState.alpha_blending()) }
+    st.max_color_attachments = 1u32
+    assert !vk_blends_ok(st, [plain, plain])
+    st.max_color_attachments = 2u32
+    assert vk_blends_ok(st, [plain, plain])
+    assert !vk_blends_ok(st, [plain, blended])
+    st.independent_blend = true
+    assert vk_blends_ok(st, [plain, blended])
+    let clear = vk_clear_color_value(gpu.ClearColor {})
+    assert vk_attachment_info(1, 2, true, .R32Uint, .Clear, .Store, clear).resolve_mode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+    assert vk_attachment_info(1, 2, true, .Rgba8Unorm, .Clear, .Store, clear).resolve_mode == VK_RESOLVE_MODE_AVERAGE_BIT
+    let render = gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT)
+    assert !vk_format_ok(st, .Rg11B10Float, render, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)
+    st.rg11b10_renderable = true
+    assert vk_format_ok(st, .Rg11B10Float, render, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)
+}

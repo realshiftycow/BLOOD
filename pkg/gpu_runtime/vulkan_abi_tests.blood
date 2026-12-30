@@ -1,0 +1,363 @@
+/// Pure-CPU ABI tests for the Vulkan 1.3 bindings: every C-layout structure size and every
+/// gpu-to-Vulkan format, usage, and pipeline-state mapping. These run on every OS without a GPU.
+namespace gpu_runtime
+
+test "Vulkan geometry and small value structs match x86_64 C sizeof" {
+    assert std.mem.size_of<VkExtent2D>() == 8u64
+    assert std.mem.size_of<VkExtent3D>() == 12u64
+    assert std.mem.size_of<VkOffset2D>() == 8u64
+    assert std.mem.size_of<VkOffset3D>() == 12u64
+    assert std.mem.size_of<VkRect2D>() == 16u64
+    assert std.mem.size_of<VkViewport>() == 24u64
+    assert std.mem.size_of<VkClearColorValue>() == 16u64
+    assert std.mem.size_of<VkClearDepthStencilValue>() == 8u64
+    assert std.mem.size_of<VkClearValue>() == 16u64
+    assert std.mem.size_of<VkComponentMapping>() == 16u64
+    assert std.mem.size_of<VkImageSubresourceLayers>() == 16u64
+    assert std.mem.size_of<VkImageSubresourceRange>() == 20u64
+    assert std.mem.size_of<VkStencilOpState>() == 28u64
+    assert std.mem.size_of<VkFormatProperties>() == 12u64
+}
+
+test "Vulkan memory and physical-device feature structs match x86_64 C sizeof" {
+    assert std.mem.size_of<VkMemoryType>() == 8u64
+    assert std.mem.size_of<VkMemoryHeap>() == 16u64
+    assert std.mem.size_of<VkPhysicalDeviceMemoryProperties>() == 520u64
+    assert std.mem.size_of<VkPhysicalDeviceFeatures>() == 220u64
+    assert std.mem.size_of<VkPhysicalDeviceFeatures2>() == 240u64
+    assert std.mem.size_of<VkPhysicalDeviceVulkan13Features>() == 80u64
+    assert std.mem.size_of<VkPhysicalDeviceVulkan12Features>() == 208u64
+    assert std.mem.size_of<VkPhysicalDeviceAccelerationStructureFeaturesKHR>() == 40u64
+    assert std.mem.size_of<VkPhysicalDeviceRayQueryFeaturesKHR>() == 24u64
+    assert std.mem.size_of<VkPhysicalDeviceDynamicRenderingFeatures>() == 24u64
+    assert std.mem.size_of<VkPhysicalDeviceSynchronization2Features>() == 24u64
+}
+
+test "Vulkan instance, device, and memory structs match x86_64 C sizeof" {
+    assert std.mem.size_of<VkApplicationInfo>() == 48u64
+    assert std.mem.size_of<VkInstanceCreateInfo>() == 64u64
+    assert std.mem.size_of<VkDeviceQueueCreateInfo>() == 40u64
+    assert std.mem.size_of<VkDeviceCreateInfo>() == 72u64
+    assert std.mem.size_of<VkMemoryRequirements>() == 24u64
+    assert std.mem.size_of<VkMemoryAllocateInfo>() == 32u64
+    assert std.mem.size_of<VkMappedMemoryRange>() == 40u64
+    assert std.mem.size_of<VkMemoryDedicatedAllocateInfo>() == 32u64
+    assert std.mem.size_of<VkExternalMemoryImageCreateInfo>() == 24u64
+    assert std.mem.size_of<VkExternalMemoryBufferCreateInfo>() == 24u64
+    assert std.mem.size_of<VkExportMemoryAllocateInfo>() == 24u64
+    assert std.mem.size_of<VkPhysicalDeviceExternalImageFormatInfo>() == 24u64
+    assert std.mem.size_of<VkMemoryGetFdInfoKHR>() == 32u64
+    assert std.mem.size_of<VkImportMemoryFdInfoKHR>() == 24u64
+    assert std.mem.size_of<VkMemoryFdPropertiesKHR>() == 24u64
+}
+
+test "Vulkan buffer, image, and sampler structs match x86_64 C sizeof" {
+    assert std.mem.size_of<VkBufferCreateInfo>() == 56u64
+    assert std.mem.size_of<VkBufferViewCreateInfo>() == 56u64
+    assert std.mem.size_of<VkBufferCopy>() == 24u64
+    assert std.mem.size_of<VkImageCreateInfo>() == 88u64
+    assert std.mem.size_of<VkImageViewCreateInfo>() == 80u64
+    assert std.mem.size_of<VkImageCopy>() == 68u64
+    assert std.mem.size_of<VkBufferImageCopy>() == 56u64
+    assert std.mem.size_of<VkSamplerCreateInfo>() == 80u64
+    assert std.mem.size_of<VkShaderModuleCreateInfo>() == 40u64
+}
+
+test "Vulkan descriptor structs match x86_64 C sizeof" {
+    assert std.mem.size_of<VkDescriptorSetLayoutBinding>() == 24u64
+    assert std.mem.size_of<VkDescriptorSetLayoutCreateInfo>() == 32u64
+    assert std.mem.size_of<VkDescriptorSetLayoutBindingFlagsCreateInfo>() == 32u64
+    assert std.mem.size_of<VkDescriptorPoolSize>() == 8u64
+    assert std.mem.size_of<VkDescriptorPoolCreateInfo>() == 40u64
+    assert std.mem.size_of<VkDescriptorSetAllocateInfo>() == 40u64
+    assert std.mem.size_of<VkDescriptorBufferInfo>() == 24u64
+    assert std.mem.size_of<VkDescriptorImageInfo>() == 24u64
+    assert std.mem.size_of<VkWriteDescriptorSet>() == 64u64
+    assert std.mem.size_of<VkCopyDescriptorSet>() == 56u64
+}
+
+test "Vulkan pipeline and graphics-state structs match x86_64 C sizeof" {
+    assert std.mem.size_of<VkPushConstantRange>() == 12u64
+    assert std.mem.size_of<VkPipelineLayoutCreateInfo>() == 48u64
+    assert std.mem.size_of<VkPipelineShaderStageCreateInfo>() == 48u64
+    assert std.mem.size_of<VkComputePipelineCreateInfo>() == 96u64
+    assert std.mem.size_of<VkVertexInputBindingDescription>() == 12u64
+    assert std.mem.size_of<VkVertexInputAttributeDescription>() == 16u64
+    assert std.mem.size_of<VkPipelineVertexInputStateCreateInfo>() == 48u64
+    assert std.mem.size_of<VkPipelineInputAssemblyStateCreateInfo>() == 32u64
+    assert std.mem.size_of<VkPipelineViewportStateCreateInfo>() == 48u64
+    assert std.mem.size_of<VkPipelineRasterizationStateCreateInfo>() == 64u64
+    assert std.mem.size_of<VkPipelineMultisampleStateCreateInfo>() == 48u64
+    assert std.mem.size_of<VkPipelineDepthStencilStateCreateInfo>() == 104u64
+    assert std.mem.size_of<VkPipelineColorBlendAttachmentState>() == 32u64
+    assert std.mem.size_of<VkPipelineColorBlendStateCreateInfo>() == 56u64
+    assert std.mem.size_of<VkPipelineDynamicStateCreateInfo>() == 32u64
+    assert std.mem.size_of<VkGraphicsPipelineCreateInfo>() == 144u64
+    assert std.mem.size_of<VkPipelineCacheCreateInfo>() == 40u64
+}
+
+test "Vulkan dynamic-rendering and synchronization2 structs match x86_64 C sizeof" {
+    assert std.mem.size_of<VkRenderingAttachmentInfo>() == 72u64
+    assert std.mem.size_of<VkRenderingInfo>() == 72u64
+    assert std.mem.size_of<VkPipelineRenderingCreateInfo>() == 40u64
+    assert std.mem.size_of<VkMemoryBarrier2>() == 48u64
+    assert std.mem.size_of<VkBufferMemoryBarrier2>() == 80u64
+    assert std.mem.size_of<VkImageMemoryBarrier2>() == 96u64
+    assert std.mem.size_of<VkDependencyInfo>() == 64u64
+    assert std.mem.size_of<VkSemaphoreSubmitInfo>() == 48u64
+    assert std.mem.size_of<VkCommandBufferSubmitInfo>() == 32u64
+    assert std.mem.size_of<VkSubmitInfo2>() == 64u64
+}
+
+test "Vulkan command, query, swapchain, and indirect structs match x86_64 C sizeof" {
+    assert std.mem.size_of<VkCommandPoolCreateInfo>() == 24u64
+    assert std.mem.size_of<VkCommandBufferAllocateInfo>() == 32u64
+    assert std.mem.size_of<VkCommandBufferBeginInfo>() == 32u64
+    assert std.mem.size_of<VkSubmitInfo>() == 72u64
+    assert std.mem.size_of<VkFenceCreateInfo>() == 24u64
+    assert std.mem.size_of<VkSemaphoreCreateInfo>() == 24u64
+    assert std.mem.size_of<VkSemaphoreTypeCreateInfo>() == 32u64
+    assert std.mem.size_of<VkSemaphoreWaitInfo>() == 40u64
+    assert std.mem.size_of<VkSemaphoreSignalInfo>() == 32u64
+    assert std.mem.size_of<VkTimelineSemaphoreSubmitInfo>() == 48u64
+    assert std.mem.size_of<VkQueryPoolCreateInfo>() == 32u64
+    assert std.mem.size_of<VkSwapchainCreateInfoKHR>() == 104u64
+    assert std.mem.size_of<VkPresentInfoKHR>() == 64u64
+    assert std.mem.size_of<VkWaylandSurfaceCreateInfoKHR>() == 40u64
+    assert std.mem.size_of<VkXcbSurfaceCreateInfoKHR>() == 40u64
+    assert std.mem.size_of<VkWin32SurfaceCreateInfoKHR>() == 40u64
+    assert std.mem.size_of<VkDispatchIndirectCommand>() == 12u64
+    assert std.mem.size_of<VkDrawIndirectCommand>() == 16u64
+    assert std.mem.size_of<VkDrawIndexedIndirectCommand>() == 20u64
+}
+
+test "vk_format_for maps all 25 TextureFormat variants to exact distinct VkFormat values" {
+    assert vk_format_for(.R8Unorm) == 9u32
+    assert vk_format_for(.Rg8Uint) == 20u32
+    assert vk_format_for(.R16Float) == 76u32
+    assert vk_format_for(.Rgba8Unorm) == 37u32
+    assert vk_format_for(.Rgba8UnormSrgb) == 43u32
+    assert vk_format_for(.Bgra8Unorm) == 44u32
+    assert vk_format_for(.Bgra8UnormSrgb) == 50u32
+    assert vk_format_for(.Rgba16Float) == 97u32
+    assert vk_format_for(.Rgba32Float) == 109u32
+    assert vk_format_for(.Depth32Float) == 126u32
+    assert vk_format_for(.Rg8Unorm) == 16u32
+    assert vk_format_for(.R16Uint) == 74u32
+    assert vk_format_for(.Rg16Float) == 83u32
+    assert vk_format_for(.Rgba16Uint) == 95u32
+    assert vk_format_for(.R32Float) == 100u32
+    assert vk_format_for(.R32Uint) == 98u32
+    assert vk_format_for(.R32Sint) == 99u32
+    assert vk_format_for(.Rg32Float) == 103u32
+    assert vk_format_for(.Rg32Uint) == 101u32
+    assert vk_format_for(.Rgba32Uint) == 107u32
+    assert vk_format_for(.Rgb10A2Unorm) == 64u32
+    assert vk_format_for(.Rg11B10Float) == 122u32
+    assert vk_format_for(.Depth16Unorm) == 124u32
+    assert vk_format_for(.Stencil8) == 127u32
+    assert vk_format_for(.Depth32FloatStencil8) == 130u32
+
+    let values: [u32; 25] = [
+        vk_format_for(.R8Unorm),
+        vk_format_for(.Rg8Uint),
+        vk_format_for(.R16Float),
+        vk_format_for(.Rgba8Unorm),
+        vk_format_for(.Rgba8UnormSrgb),
+        vk_format_for(.Bgra8Unorm),
+        vk_format_for(.Bgra8UnormSrgb),
+        vk_format_for(.Rgba16Float),
+        vk_format_for(.Rgba32Float),
+        vk_format_for(.Depth32Float),
+        vk_format_for(.Rg8Unorm),
+        vk_format_for(.R16Uint),
+        vk_format_for(.Rg16Float),
+        vk_format_for(.Rgba16Uint),
+        vk_format_for(.R32Float),
+        vk_format_for(.R32Uint),
+        vk_format_for(.R32Sint),
+        vk_format_for(.Rg32Float),
+        vk_format_for(.Rg32Uint),
+        vk_format_for(.Rgba32Uint),
+        vk_format_for(.Rgb10A2Unorm),
+        vk_format_for(.Rg11B10Float),
+        vk_format_for(.Depth16Unorm),
+        vk_format_for(.Stencil8),
+        vk_format_for(.Depth32FloatStencil8),
+    ]
+    for i in 0..values.len() {
+        assert values[i] != 0u32
+        for j in 0..i {
+            assert values[i] != values[j]
+        }
+    }
+}
+
+test "vk_aspect_mask_for selects exact color, depth, stencil, and combined aspect bits" {
+    assert vk_aspect_mask_for(.R8Unorm) == 1u32
+    assert vk_aspect_mask_for(.Rg8Uint) == 1u32
+    assert vk_aspect_mask_for(.R16Float) == 1u32
+    assert vk_aspect_mask_for(.Rgba8Unorm) == 1u32
+    assert vk_aspect_mask_for(.Rgba8UnormSrgb) == 1u32
+    assert vk_aspect_mask_for(.Bgra8Unorm) == 1u32
+    assert vk_aspect_mask_for(.Bgra8UnormSrgb) == 1u32
+    assert vk_aspect_mask_for(.Rgba16Float) == 1u32
+    assert vk_aspect_mask_for(.Rgba32Float) == 1u32
+    assert vk_aspect_mask_for(.Rg8Unorm) == 1u32
+    assert vk_aspect_mask_for(.R16Uint) == 1u32
+    assert vk_aspect_mask_for(.Rg16Float) == 1u32
+    assert vk_aspect_mask_for(.Rgba16Uint) == 1u32
+    assert vk_aspect_mask_for(.R32Float) == 1u32
+    assert vk_aspect_mask_for(.R32Uint) == 1u32
+    assert vk_aspect_mask_for(.R32Sint) == 1u32
+    assert vk_aspect_mask_for(.Rg32Float) == 1u32
+    assert vk_aspect_mask_for(.Rg32Uint) == 1u32
+    assert vk_aspect_mask_for(.Rgba32Uint) == 1u32
+    assert vk_aspect_mask_for(.Rgb10A2Unorm) == 1u32
+    assert vk_aspect_mask_for(.Rg11B10Float) == 1u32
+    assert vk_aspect_mask_for(.Depth32Float) == 2u32
+    assert vk_aspect_mask_for(.Depth16Unorm) == 2u32
+    assert vk_aspect_mask_for(.Stencil8) == 4u32
+    assert vk_aspect_mask_for(.Depth32FloatStencil8) == 6u32
+}
+
+test "vk_image_type_for and vk_image_view_type_for map every TextureDimension" {
+    assert vk_image_type_for(.D1) == 0u32
+    assert vk_image_type_for(.D2) == 1u32
+    assert vk_image_type_for(.D2Array) == 1u32
+    assert vk_image_type_for(.D3) == 2u32
+    assert vk_image_type_for(.Cube) == 1u32
+
+    assert vk_image_view_type_for(.D1) == 0u32
+    assert vk_image_view_type_for(.D2) == 1u32
+    assert vk_image_view_type_for(.D2Array) == 5u32
+    assert vk_image_view_type_for(.D3) == 2u32
+    assert vk_image_view_type_for(.Cube) == 3u32
+}
+
+test "vk_buffer_usage_for maps every BufferUsage bit exactly" {
+    assert vk_buffer_usage_for(gpu.BufferUsage.from_bits(0u32)) == 0u32
+    assert vk_buffer_usage_for(gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC)) == 1u32
+    assert vk_buffer_usage_for(gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST)) == 2u32
+    assert vk_buffer_usage_for(gpu.BufferUsage.from_bits(gpu.BUF_QUERY_RESOLVE)) == 2u32
+    assert vk_buffer_usage_for(gpu.BufferUsage.from_bits(gpu.BUF_INDEX)) == 64u32
+    assert vk_buffer_usage_for(gpu.BufferUsage.from_bits(gpu.BUF_VERTEX)) == 128u32
+    assert vk_buffer_usage_for(gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM)) == 16u32
+    assert vk_buffer_usage_for(gpu.BufferUsage.from_bits(gpu.BUF_STORAGE)) == 32u32
+    assert vk_buffer_usage_for(gpu.BufferUsage.from_bits(gpu.BUF_INDIRECT)) == 256u32
+    assert vk_buffer_usage_for(gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ)) == 0u32
+    assert vk_buffer_usage_for(gpu.BufferUsage.from_bits(gpu.BUF_MAP_WRITE)) == 0u32
+    assert vk_buffer_usage_for(gpu.BufferUsage.from_bits(
+        gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST | gpu.BUF_INDEX | gpu.BUF_VERTEX
+            | gpu.BUF_UNIFORM | gpu.BUF_STORAGE | gpu.BUF_INDIRECT,
+    )) == 499u32
+}
+
+test "vk_image_usage_for maps every TextureUsage bit exactly" {
+    assert vk_image_usage_for(gpu.TextureUsage.from_bits(0u32)) == 0u32
+    assert vk_image_usage_for(gpu.TextureUsage.from_bits(gpu.TEX_COPY_SRC)) == 1u32
+    assert vk_image_usage_for(gpu.TextureUsage.from_bits(gpu.TEX_COPY_DST)) == 2u32
+    assert vk_image_usage_for(gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED)) == 4u32
+    assert vk_image_usage_for(gpu.TextureUsage.from_bits(gpu.TEX_STORAGE)) == 8u32
+    assert vk_image_usage_for(gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT)) == 16u32
+    assert vk_image_usage_for(gpu.TextureUsage.from_bits(gpu.TEX_TRANSIENT)) == 0x40u32
+    assert vk_image_usage_for(gpu.TextureUsage.from_bits(
+        gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST | gpu.TEX_SAMPLED
+            | gpu.TEX_STORAGE | gpu.TEX_RENDER_ATTACHMENT,
+    )) == 31u32
+    assert vk_image_usage_for(gpu.TextureUsage.from_bits(
+        gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST | gpu.TEX_SAMPLED
+            | gpu.TEX_STORAGE | gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_TRANSIENT,
+    )) == 95u32
+}
+
+test "vk_compare_op_for maps every CompareOp to its exact VkCompareOp" {
+    assert vk_compare_op_for(.Never) == 0u32
+    assert vk_compare_op_for(.Less) == 1u32
+    assert vk_compare_op_for(.Equal) == 2u32
+    assert vk_compare_op_for(.LessEqual) == 3u32
+    assert vk_compare_op_for(.Greater) == 4u32
+    assert vk_compare_op_for(.NotEqual) == 5u32
+    assert vk_compare_op_for(.GreaterEqual) == 6u32
+    assert vk_compare_op_for(.Always) == 7u32
+}
+
+test "vk_blend_factor_for maps every BlendFactor to its exact VkBlendFactor" {
+    assert vk_blend_factor_for(.Zero) == 0u32
+    assert vk_blend_factor_for(.One) == 1u32
+    assert vk_blend_factor_for(.Src) == 2u32
+    assert vk_blend_factor_for(.OneMinusSrc) == 3u32
+    assert vk_blend_factor_for(.Dst) == 4u32
+    assert vk_blend_factor_for(.OneMinusDst) == 5u32
+    assert vk_blend_factor_for(.SrcAlpha) == 6u32
+    assert vk_blend_factor_for(.OneMinusSrcAlpha) == 7u32
+    assert vk_blend_factor_for(.DstAlpha) == 8u32
+    assert vk_blend_factor_for(.OneMinusDstAlpha) == 9u32
+    assert vk_blend_factor_for(.SrcAlphaSaturated) == 14u32
+}
+
+test "vk_vertex_format_for maps every VertexFormat to its exact VkFormat" {
+    assert vk_vertex_format_for(.Float32) == 100u32
+    assert vk_vertex_format_for(.Float32x2) == 103u32
+    assert vk_vertex_format_for(.Float32x3) == 106u32
+    assert vk_vertex_format_for(.Float32x4) == 109u32
+    assert vk_vertex_format_for(.Uint32) == 98u32
+    assert vk_vertex_format_for(.Uint32x2) == 101u32
+    assert vk_vertex_format_for(.Uint32x4) == 107u32
+    assert vk_vertex_format_for(.Sint32) == 99u32
+    assert vk_vertex_format_for(.Unorm8x4) == 37u32
+    assert vk_vertex_format_for(.Float16x2) == 83u32
+    assert vk_vertex_format_for(.Float16x4) == 97u32
+    assert vk_vertex_format_for(.Snorm8x4) == 38u32
+    assert vk_vertex_format_for(.Uint8x4) == 41u32
+    assert vk_vertex_format_for(.Sint8x4) == 42u32
+    assert vk_vertex_format_for(.Unorm16x2) == 77u32
+    assert vk_vertex_format_for(.Snorm16x2) == 78u32
+    assert vk_vertex_format_for(.Uint16x2) == 81u32
+    assert vk_vertex_format_for(.Sint16x2) == 82u32
+    assert vk_vertex_format_for(.Unorm16x4) == 91u32
+    assert vk_vertex_format_for(.Snorm16x4) == 92u32
+    assert vk_vertex_format_for(.Uint16x4) == 95u32
+    assert vk_vertex_format_for(.Sint16x4) == 96u32
+    assert vk_vertex_format_for(.Uint32x3) == 104u32
+    assert vk_vertex_format_for(.Sint32x2) == 102u32
+    assert vk_vertex_format_for(.Sint32x3) == 105u32
+    assert vk_vertex_format_for(.Sint32x4) == 108u32
+    assert vk_vertex_format_for(.Unorm10_10_10_2) == 64u32
+
+    let values: [u32; 27] = [
+        vk_vertex_format_for(.Float32),
+        vk_vertex_format_for(.Float32x2),
+        vk_vertex_format_for(.Float32x3),
+        vk_vertex_format_for(.Float32x4),
+        vk_vertex_format_for(.Uint32),
+        vk_vertex_format_for(.Uint32x2),
+        vk_vertex_format_for(.Uint32x4),
+        vk_vertex_format_for(.Sint32),
+        vk_vertex_format_for(.Unorm8x4),
+        vk_vertex_format_for(.Float16x2),
+        vk_vertex_format_for(.Float16x4),
+        vk_vertex_format_for(.Snorm8x4),
+        vk_vertex_format_for(.Uint8x4),
+        vk_vertex_format_for(.Sint8x4),
+        vk_vertex_format_for(.Unorm16x2),
+        vk_vertex_format_for(.Snorm16x2),
+        vk_vertex_format_for(.Uint16x2),
+        vk_vertex_format_for(.Sint16x2),
+        vk_vertex_format_for(.Unorm16x4),
+        vk_vertex_format_for(.Snorm16x4),
+        vk_vertex_format_for(.Uint16x4),
+        vk_vertex_format_for(.Sint16x4),
+        vk_vertex_format_for(.Uint32x3),
+        vk_vertex_format_for(.Sint32x2),
+        vk_vertex_format_for(.Sint32x3),
+        vk_vertex_format_for(.Sint32x4),
+        vk_vertex_format_for(.Unorm10_10_10_2),
+    ]
+    for i in 0..values.len() {
+        assert values[i] != 0u32
+        for j in 0..i {
+            assert values[i] != values[j]
+        }
+    }
+}

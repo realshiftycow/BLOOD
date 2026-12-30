@@ -1,0 +1,84 @@
+/// Pipeline-cache blob framing on top of [[gpu.CacheHeader]].
+///
+/// A blob is the 48-byte little-endian [[gpu.CacheHeader]] followed by the raw driver payload.
+/// `device_hash` binds a blob to a GPU/driver fingerprint and `driver_hash` binds it to a
+/// specific driver build; both are verified on decode.
+namespace gpu_runtime;
+
+/// Magic identifying a Blood GPU pipeline-cache blob.
+pub const PIPELINE_CACHE_MAGIC: u64 = 0x4247_5052_5043_0001u64
+/// Envelope version accepted by [[encode_pipeline_cache]] and [[decode_pipeline_cache]].
+pub const PIPELINE_CACHE_VERSION: u64 = 1u64
+/// Hard cap on an encoded blob (header plus payload): 64 MiB.
+pub const MAX_PIPELINE_CACHE_BYTES: u64 = 67108864u64
+
+priv const MAX_PAYLOAD_BYTES: u64 = MAX_PIPELINE_CACHE_BYTES - gpu.CACHE_HEADER_BYTES
+
+/// Encodes `payload` into a pipeline-cache blob bound to `device_hash` and `driver_hash`.
+/// Fails with `.InvalidDesc` when the encoded blob would exceed [[MAX_PIPELINE_CACHE_BYTES]].
+pub fn encode_pipeline_cache(device_hash: u64, driver_hash: u64, payload: [u8]) -> Vec<u8> fails { gpu.Error } {
+    if payload.len() > MAX_PAYLOAD_BYTES { fail .InvalidDesc }
+    let total: u64 = gpu.CACHE_HEADER_BYTES + payload.len()
+    let header: gpu.CacheHeader = gpu.CacheHeader.for_payload(
+        PIPELINE_CACHE_MAGIC,
+        PIPELINE_CACHE_VERSION,
+        device_hash,
+        driver_hash,
+        payload,
+    )
+    let blob: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
+    let hdr: [u8] = blob.slice_mut(0u64, gpu.CACHE_HEADER_BYTES)
+    if !header.encode_le(mut hdr) { fail .InvalidDesc }
+    blob.copy_from_slice(gpu.CACHE_HEADER_BYTES, payload, 0u64, payload.len())
+    blob.into_vec()
+}
+
+/// Decodes and validates a pipeline-cache blob for `device_hash` and `driver_hash`, returning a
+/// copy of its payload. Rejects oversized, truncated, trailing, corrupted, or foreign-device /
+/// foreign-driver blobs with `.InvalidDesc`.
+pub fn decode_pipeline_cache(blob: [u8], device_hash: u64, driver_hash: u64) -> Vec<u8> fails { gpu.Error } {
+    if blob.len() > MAX_PIPELINE_CACHE_BYTES || blob.len() < gpu.CACHE_HEADER_BYTES {
+        fail .InvalidDesc
+    }
+    let .Some(header) = gpu.CacheHeader.decode_le(blob) else { fail .InvalidDesc }
+    if header.magic != PIPELINE_CACHE_MAGIC || header.version != PIPELINE_CACHE_VERSION {
+        fail .InvalidDesc
+    }
+    if header.device_hash != device_hash || header.source_hash != driver_hash {
+        fail .InvalidDesc
+    }
+    if header.payload_bytes > MAX_PAYLOAD_BYTES { fail .InvalidDesc }
+    let total: u64 = gpu.CACHE_HEADER_BYTES + header.payload_bytes
+    if total != blob.len() { fail .InvalidDesc }
+    let payload: [u8] = blob[gpu.CACHE_HEADER_BYTES..blob.len()]
+    if !header.matches(PIPELINE_CACHE_MAGIC, PIPELINE_CACHE_VERSION, device_hash, driver_hash, payload) {
+        fail .InvalidDesc
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(header.payload_bytes)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn backend_tag(backend: gpu.BackendKind) -> u32 {
+    match backend {
+        .Sim => 0u32
+        .Metal => 1u32
+        .Vulkan => 2u32
+        .D3d12 => 3u32
+        .WebGpu => 4u32
+    }
+}
+
+/// Hashes backend identity, vendor/device IDs, driver version, and adapter UUID into one 64-bit
+/// value suitable for `gpu.CacheHeader.device_hash`. The UUID is length-framed so variable-length
+/// values never collide with neighboring fields.
+pub fn device_fingerprint(backend: gpu.BackendKind, vendor_id: u32, device_id: u32, driver_version: u32, uuid: [u8]) -> u64 {
+    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64 + uuid.len())
+    framed.push_u32_le(backend_tag(backend))
+    framed.push_u32_le(vendor_id)
+    framed.push_u32_le(device_id)
+    framed.push_u32_le(driver_version)
+    framed.push_u64_le(uuid.len())
+    framed.push_bytes(uuid)
+    gpu.CacheKey.hash_bytes(framed.view_of()).lo
+}

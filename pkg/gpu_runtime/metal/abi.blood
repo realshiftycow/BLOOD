@@ -1,0 +1,787 @@
+/// Metal ABI constants, arm64 C-layout value structs, Objective-C selectors, and pure
+/// gpu-to-Metal enum mappings.
+namespace gpu_runtime
+
+// ---- Fixed binding slots ---------------------------------------------------
+
+priv const METAL_VERTEX_BUFFER_BASE: u64 = 24u64
+priv const METAL_PUSH_CONSTANT_SLOT: u64 = 30u64
+priv const NS_UTF8_STRING_ENCODING: u64 = 4u64
+
+// ---- Pixel formats (MTLPixelFormat) ----------------------------------------
+
+priv const MTL_PIXEL_FORMAT_R8_UNORM: u64 = 10u64
+priv const MTL_PIXEL_FORMAT_R16_FLOAT: u64 = 25u64
+priv const MTL_PIXEL_FORMAT_RG8_UNORM: u64 = 30u64
+priv const MTL_PIXEL_FORMAT_RG8_UINT: u64 = 33u64
+priv const MTL_PIXEL_FORMAT_R32_UINT: u64 = 53u64
+priv const MTL_PIXEL_FORMAT_R32_SINT: u64 = 54u64
+priv const MTL_PIXEL_FORMAT_R32_FLOAT: u64 = 55u64
+priv const MTL_PIXEL_FORMAT_RG16_FLOAT: u64 = 65u64
+priv const MTL_PIXEL_FORMAT_RGBA8_UNORM: u64 = 70u64
+priv const MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB: u64 = 71u64
+priv const MTL_PIXEL_FORMAT_BGRA8_UNORM: u64 = 80u64
+priv const MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB: u64 = 81u64
+priv const MTL_PIXEL_FORMAT_RGB10A2_UNORM: u64 = 90u64
+priv const MTL_PIXEL_FORMAT_RG11B10_FLOAT: u64 = 92u64
+priv const MTL_PIXEL_FORMAT_RG32_UINT: u64 = 103u64
+priv const MTL_PIXEL_FORMAT_RG32_FLOAT: u64 = 105u64
+priv const MTL_PIXEL_FORMAT_RGBA16_FLOAT: u64 = 115u64
+priv const MTL_PIXEL_FORMAT_RGBA16_UINT: u64 = 113u64
+priv const MTL_PIXEL_FORMAT_RGBA32_UINT: u64 = 123u64
+priv const MTL_PIXEL_FORMAT_RGBA32_FLOAT: u64 = 125u64
+priv const MTL_PIXEL_FORMAT_DEPTH16_UNORM: u64 = 250u64
+priv const MTL_PIXEL_FORMAT_DEPTH32_FLOAT: u64 = 252u64
+priv const MTL_PIXEL_FORMAT_STENCIL8: u64 = 253u64
+priv const MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8: u64 = 260u64
+priv const MTL_PIXEL_FORMAT_R16_UINT: u64 = 23u64
+
+// ---- Texture types (MTLTextureType) ----------------------------------------
+
+priv const MTL_TEXTURE_TYPE_1D: u64 = 0u64
+priv const MTL_TEXTURE_TYPE_1D_ARRAY: u64 = 1u64
+priv const MTL_TEXTURE_TYPE_2D: u64 = 2u64
+priv const MTL_TEXTURE_TYPE_2D_ARRAY: u64 = 3u64
+priv const MTL_TEXTURE_TYPE_2D_MULTISAMPLE: u64 = 4u64
+priv const MTL_TEXTURE_TYPE_CUBE: u64 = 5u64
+priv const MTL_TEXTURE_TYPE_CUBE_ARRAY: u64 = 6u64
+priv const MTL_TEXTURE_TYPE_3D: u64 = 7u64
+priv const MTL_TEXTURE_TYPE_2D_MULTISAMPLE_ARRAY: u64 = 8u64
+priv const MTL_TEXTURE_TYPE_TEXTURE_BUFFER: u64 = 9u64
+
+// ---- Texture usage (MTLTextureUsage) ---------------------------------------
+
+priv const MTL_TEXTURE_USAGE_UNKNOWN: u64 = 0u64
+priv const MTL_TEXTURE_USAGE_SHADER_READ: u64 = 1u64
+priv const MTL_TEXTURE_USAGE_SHADER_WRITE: u64 = 2u64
+priv const MTL_TEXTURE_USAGE_RENDER_TARGET: u64 = 4u64
+priv const MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW: u64 = 16u64
+priv const MTL_TEXTURE_USAGE_SHADER_ATOMIC: u64 = 32u64
+
+// ---- Resource options (MTLResourceOptions) ---------------------------------
+
+priv const MTL_RESOURCE_CPU_CACHE_MODE_DEFAULT_CACHE: u64 = 0u64
+priv const MTL_RESOURCE_CPU_CACHE_MODE_WRITE_COMBINED: u64 = 1u64
+priv const MTL_RESOURCE_STORAGE_MODE_SHARED: u64 = 0u64
+priv const MTL_RESOURCE_STORAGE_MODE_MANAGED: u64 = 16u64
+priv const MTL_RESOURCE_STORAGE_MODE_PRIVATE: u64 = 32u64
+priv const MTL_RESOURCE_STORAGE_MODE_MEMORYLESS: u64 = 48u64
+priv const MTL_RESOURCE_HAZARD_TRACKING_MODE_DEFAULT: u64 = 0u64
+priv const MTL_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED: u64 = 256u64
+priv const MTL_RESOURCE_HAZARD_TRACKING_MODE_TRACKED: u64 = 512u64
+
+// ---- Storage modes (MTLStorageMode) ----------------------------------------
+
+priv const MTL_STORAGE_MODE_SHARED: u64 = 0u64
+priv const MTL_STORAGE_MODE_MANAGED: u64 = 1u64
+priv const MTL_STORAGE_MODE_PRIVATE: u64 = 2u64
+priv const MTL_STORAGE_MODE_MEMORYLESS: u64 = 3u64
+
+// ---- GPU families (MTLGPUFamily) -------------------------------------------
+
+priv const MTL_GPU_FAMILY_APPLE1: i64 = 1001i64
+
+// ---- Load and store actions (MTLLoadAction, MTLStoreAction) ----------------
+
+priv const MTL_LOAD_ACTION_DONT_CARE: u64 = 0u64
+priv const MTL_LOAD_ACTION_LOAD: u64 = 1u64
+priv const MTL_LOAD_ACTION_CLEAR: u64 = 2u64
+priv const MTL_STORE_ACTION_DONT_CARE: u64 = 0u64
+priv const MTL_STORE_ACTION_STORE: u64 = 1u64
+priv const MTL_STORE_ACTION_MULTISAMPLE_RESOLVE: u64 = 2u64
+priv const MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE: u64 = 3u64
+priv const MTL_STORE_ACTION_UNKNOWN: u64 = 4u64
+priv const MTL_STORE_ACTION_CUSTOM_SAMPLE_DEPTH_STORE: u64 = 5u64
+
+// ---- Compare functions (MTLCompareFunction) --------------------------------
+
+priv const MTL_COMPARE_FUNCTION_NEVER: u64 = 0u64
+priv const MTL_COMPARE_FUNCTION_LESS: u64 = 1u64
+priv const MTL_COMPARE_FUNCTION_EQUAL: u64 = 2u64
+priv const MTL_COMPARE_FUNCTION_LESS_EQUAL: u64 = 3u64
+priv const MTL_COMPARE_FUNCTION_GREATER: u64 = 4u64
+priv const MTL_COMPARE_FUNCTION_NOT_EQUAL: u64 = 5u64
+priv const MTL_COMPARE_FUNCTION_GREATER_EQUAL: u64 = 6u64
+priv const MTL_COMPARE_FUNCTION_ALWAYS: u64 = 7u64
+
+// ---- Stencil operations (MTLStencilOperation) ------------------------------
+
+priv const MTL_STENCIL_OPERATION_KEEP: u64 = 0u64
+priv const MTL_STENCIL_OPERATION_ZERO: u64 = 1u64
+priv const MTL_STENCIL_OPERATION_REPLACE: u64 = 2u64
+priv const MTL_STENCIL_OPERATION_INCREMENT_CLAMP: u64 = 3u64
+priv const MTL_STENCIL_OPERATION_DECREMENT_CLAMP: u64 = 4u64
+priv const MTL_STENCIL_OPERATION_INVERT: u64 = 5u64
+priv const MTL_STENCIL_OPERATION_INCREMENT_WRAP: u64 = 6u64
+priv const MTL_STENCIL_OPERATION_DECREMENT_WRAP: u64 = 7u64
+
+// ---- Primitive types (MTLPrimitiveType) ------------------------------------
+
+priv const MTL_PRIMITIVE_TYPE_POINT: u64 = 0u64
+priv const MTL_PRIMITIVE_TYPE_LINE: u64 = 1u64
+priv const MTL_PRIMITIVE_TYPE_LINE_STRIP: u64 = 2u64
+priv const MTL_PRIMITIVE_TYPE_TRIANGLE: u64 = 3u64
+priv const MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP: u64 = 4u64
+
+// ---- Index types (MTLIndexType) --------------------------------------------
+
+priv const MTL_INDEX_TYPE_UINT16: u64 = 0u64
+priv const MTL_INDEX_TYPE_UINT32: u64 = 1u64
+
+// ---- Cull modes and winding (MTLCullMode, MTLWinding) ----------------------
+
+priv const MTL_CULL_MODE_NONE: u64 = 0u64
+priv const MTL_CULL_MODE_FRONT: u64 = 1u64
+priv const MTL_CULL_MODE_BACK: u64 = 2u64
+priv const MTL_DEPTH_CLIP_MODE_CLIP: u64 = 0u64
+priv const MTL_DEPTH_CLIP_MODE_CLAMP: u64 = 1u64
+priv const MTL_WINDING_CLOCKWISE: u64 = 0u64
+priv const MTL_WINDING_COUNTER_CLOCKWISE: u64 = 1u64
+
+// ---- Blend factors (MTLBlendFactor) ----------------------------------------
+
+priv const MTL_BLEND_FACTOR_ZERO: u64 = 0u64
+priv const MTL_BLEND_FACTOR_ONE: u64 = 1u64
+priv const MTL_BLEND_FACTOR_SOURCE_COLOR: u64 = 2u64
+priv const MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_COLOR: u64 = 3u64
+priv const MTL_BLEND_FACTOR_SOURCE_ALPHA: u64 = 4u64
+priv const MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA: u64 = 5u64
+priv const MTL_BLEND_FACTOR_DESTINATION_COLOR: u64 = 6u64
+priv const MTL_BLEND_FACTOR_ONE_MINUS_DESTINATION_COLOR: u64 = 7u64
+priv const MTL_BLEND_FACTOR_DESTINATION_ALPHA: u64 = 8u64
+priv const MTL_BLEND_FACTOR_ONE_MINUS_DESTINATION_ALPHA: u64 = 9u64
+priv const MTL_BLEND_FACTOR_SOURCE_ALPHA_SATURATED: u64 = 10u64
+priv const MTL_BLEND_FACTOR_BLEND_COLOR: u64 = 11u64
+priv const MTL_BLEND_FACTOR_ONE_MINUS_BLEND_COLOR: u64 = 12u64
+priv const MTL_BLEND_FACTOR_BLEND_ALPHA: u64 = 13u64
+priv const MTL_BLEND_FACTOR_ONE_MINUS_BLEND_ALPHA: u64 = 14u64
+priv const MTL_BLEND_FACTOR_SOURCE_1_COLOR: u64 = 15u64
+priv const MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_1_COLOR: u64 = 16u64
+priv const MTL_BLEND_FACTOR_SOURCE_1_ALPHA: u64 = 17u64
+priv const MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_1_ALPHA: u64 = 18u64
+priv const MTL_BLEND_FACTOR_UNSPECIALIZED: u64 = 19u64
+
+// ---- Blend operations (MTLBlendOperation) ----------------------------------
+
+priv const MTL_BLEND_OPERATION_ADD: u64 = 0u64
+priv const MTL_BLEND_OPERATION_SUBTRACT: u64 = 1u64
+priv const MTL_BLEND_OPERATION_REVERSE_SUBTRACT: u64 = 2u64
+priv const MTL_BLEND_OPERATION_MIN: u64 = 3u64
+priv const MTL_BLEND_OPERATION_MAX: u64 = 4u64
+priv const MTL_BLEND_OPERATION_UNSPECIALIZED: u64 = 5u64
+
+// ---- Color write mask (MTLColorWriteMask) ----------------------------------
+
+priv const MTL_COLOR_WRITE_MASK_NONE: u64 = 0u64
+priv const MTL_COLOR_WRITE_MASK_RED: u64 = 8u64
+priv const MTL_COLOR_WRITE_MASK_GREEN: u64 = 4u64
+priv const MTL_COLOR_WRITE_MASK_BLUE: u64 = 2u64
+priv const MTL_COLOR_WRITE_MASK_ALPHA: u64 = 1u64
+priv const MTL_COLOR_WRITE_MASK_ALL: u64 = 15u64
+priv const MTL_COLOR_WRITE_MASK_UNSPECIALIZED: u64 = 16u64
+
+// ---- Vertex formats (MTLVertexFormat) --------------------------------------
+
+priv const MTL_VERTEX_FORMAT_INVALID: u64 = 0u64
+priv const MTL_VERTEX_FORMAT_UCHAR2: u64 = 1u64
+priv const MTL_VERTEX_FORMAT_UCHAR3: u64 = 2u64
+priv const MTL_VERTEX_FORMAT_UCHAR4: u64 = 3u64
+priv const MTL_VERTEX_FORMAT_CHAR2: u64 = 4u64
+priv const MTL_VERTEX_FORMAT_CHAR3: u64 = 5u64
+priv const MTL_VERTEX_FORMAT_CHAR4: u64 = 6u64
+priv const MTL_VERTEX_FORMAT_UCHAR2_NORMALIZED: u64 = 7u64
+priv const MTL_VERTEX_FORMAT_UCHAR3_NORMALIZED: u64 = 8u64
+priv const MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED: u64 = 9u64
+priv const MTL_VERTEX_FORMAT_CHAR2_NORMALIZED: u64 = 10u64
+priv const MTL_VERTEX_FORMAT_CHAR3_NORMALIZED: u64 = 11u64
+priv const MTL_VERTEX_FORMAT_CHAR4_NORMALIZED: u64 = 12u64
+priv const MTL_VERTEX_FORMAT_USHORT2: u64 = 13u64
+priv const MTL_VERTEX_FORMAT_USHORT3: u64 = 14u64
+priv const MTL_VERTEX_FORMAT_USHORT4: u64 = 15u64
+priv const MTL_VERTEX_FORMAT_SHORT2: u64 = 16u64
+priv const MTL_VERTEX_FORMAT_SHORT3: u64 = 17u64
+priv const MTL_VERTEX_FORMAT_SHORT4: u64 = 18u64
+priv const MTL_VERTEX_FORMAT_USHORT2_NORMALIZED: u64 = 19u64
+priv const MTL_VERTEX_FORMAT_USHORT3_NORMALIZED: u64 = 20u64
+priv const MTL_VERTEX_FORMAT_USHORT4_NORMALIZED: u64 = 21u64
+priv const MTL_VERTEX_FORMAT_SHORT2_NORMALIZED: u64 = 22u64
+priv const MTL_VERTEX_FORMAT_SHORT3_NORMALIZED: u64 = 23u64
+priv const MTL_VERTEX_FORMAT_SHORT4_NORMALIZED: u64 = 24u64
+priv const MTL_VERTEX_FORMAT_HALF2: u64 = 25u64
+priv const MTL_VERTEX_FORMAT_HALF3: u64 = 26u64
+priv const MTL_VERTEX_FORMAT_HALF4: u64 = 27u64
+priv const MTL_VERTEX_FORMAT_FLOAT: u64 = 28u64
+priv const MTL_VERTEX_FORMAT_FLOAT2: u64 = 29u64
+priv const MTL_VERTEX_FORMAT_FLOAT3: u64 = 30u64
+priv const MTL_VERTEX_FORMAT_FLOAT4: u64 = 31u64
+priv const MTL_VERTEX_FORMAT_INT: u64 = 32u64
+priv const MTL_VERTEX_FORMAT_INT2: u64 = 33u64
+priv const MTL_VERTEX_FORMAT_INT3: u64 = 34u64
+priv const MTL_VERTEX_FORMAT_INT4: u64 = 35u64
+priv const MTL_VERTEX_FORMAT_UINT: u64 = 36u64
+priv const MTL_VERTEX_FORMAT_UINT2: u64 = 37u64
+priv const MTL_VERTEX_FORMAT_UINT3: u64 = 38u64
+priv const MTL_VERTEX_FORMAT_UINT4: u64 = 39u64
+priv const MTL_VERTEX_FORMAT_INT1010102_NORMALIZED: u64 = 40u64
+priv const MTL_VERTEX_FORMAT_UINT1010102_NORMALIZED: u64 = 41u64
+priv const MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED_BGRA: u64 = 42u64
+priv const MTL_VERTEX_FORMAT_UCHAR: u64 = 45u64
+priv const MTL_VERTEX_FORMAT_CHAR: u64 = 46u64
+priv const MTL_VERTEX_FORMAT_UCHAR_NORMALIZED: u64 = 47u64
+priv const MTL_VERTEX_FORMAT_CHAR_NORMALIZED: u64 = 48u64
+priv const MTL_VERTEX_FORMAT_USHORT: u64 = 49u64
+priv const MTL_VERTEX_FORMAT_SHORT: u64 = 50u64
+priv const MTL_VERTEX_FORMAT_USHORT_NORMALIZED: u64 = 51u64
+priv const MTL_VERTEX_FORMAT_SHORT_NORMALIZED: u64 = 52u64
+priv const MTL_VERTEX_FORMAT_HALF: u64 = 53u64
+priv const MTL_VERTEX_FORMAT_FLOAT_RG11B10: u64 = 54u64
+priv const MTL_VERTEX_FORMAT_FLOAT_RGB9E5: u64 = 55u64
+
+// ---- Vertex step functions (MTLVertexStepFunction) -------------------------
+
+priv const MTL_VERTEX_STEP_FUNCTION_CONSTANT: u64 = 0u64
+priv const MTL_VERTEX_STEP_FUNCTION_PER_VERTEX: u64 = 1u64
+priv const MTL_VERTEX_STEP_FUNCTION_PER_INSTANCE: u64 = 2u64
+priv const MTL_VERTEX_STEP_FUNCTION_PER_PATCH: u64 = 3u64
+priv const MTL_VERTEX_STEP_FUNCTION_PER_PATCH_CONTROL_POINT: u64 = 4u64
+
+// ---- Sampler filters (MTLSamplerMinMagFilter, MTLSamplerMipFilter) ---------
+
+priv const MTL_SAMPLER_MIN_MAG_FILTER_NEAREST: u64 = 0u64
+priv const MTL_SAMPLER_MIN_MAG_FILTER_LINEAR: u64 = 1u64
+priv const MTL_SAMPLER_MIP_FILTER_NOT_MIPMAPPED: u64 = 0u64
+priv const MTL_SAMPLER_MIP_FILTER_NEAREST: u64 = 1u64
+priv const MTL_SAMPLER_MIP_FILTER_LINEAR: u64 = 2u64
+
+// ---- Sampler address modes (MTLSamplerAddressMode) -------------------------
+
+priv const MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u64 = 0u64
+priv const MTL_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE: u64 = 1u64
+priv const MTL_SAMPLER_ADDRESS_MODE_REPEAT: u64 = 2u64
+priv const MTL_SAMPLER_ADDRESS_MODE_MIRROR_REPEAT: u64 = 3u64
+priv const MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_ZERO: u64 = 4u64
+priv const MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER_COLOR: u64 = 5u64
+
+// ---- Barrier scopes (MTLBarrierScope) --------------------------------------
+
+priv const MTL_BARRIER_SCOPE_BUFFERS: u64 = 1u64
+priv const MTL_BARRIER_SCOPE_TEXTURES: u64 = 2u64
+priv const MTL_BARRIER_SCOPE_RENDER_TARGETS: u64 = 4u64
+
+// ---- Command buffer status (MTLCommandBufferStatus) ------------------------
+
+priv const MTL_COMMAND_BUFFER_STATUS_COMPLETED: u64 = 4u64
+priv const MTL_COMMAND_BUFFER_STATUS_ERROR: u64 = 5u64
+
+// ---- Objective-C handle wrapper --------------------------------------------
+
+@derive(Copy, Eq, Show) @repr(transparent)
+pub struct MetalObj { priv raw: u64 }
+
+pub fn metal_obj(raw: u64) -> MetalObj { MetalObj { raw } }
+pub fn metal_raw(o: MetalObj) -> u64 { o.raw }
+pub fn metal_is_null(o: MetalObj) -> bool { o.raw == 0u64 }
+
+// ---- arm64 C-layout value structs ------------------------------------------
+
+/// MTLSize: 24 bytes, alignment 8.
+@derive(Copy) @repr(C)
+pub struct MtlSize {
+    pub width: u64
+    pub height: u64
+    pub depth: u64
+}
+
+/// MTLOrigin: 24 bytes, alignment 8.
+@derive(Copy) @repr(C)
+pub struct MtlOrigin {
+    pub x: u64
+    pub y: u64
+    pub z: u64
+}
+
+/// MTLRegion: 48 bytes, alignment 8.
+@derive(Copy) @repr(C)
+pub struct MtlRegion {
+    pub origin: MtlOrigin
+    pub size: MtlSize
+}
+
+/// MTLClearColor: 32 bytes, alignment 8.
+@derive(Copy) @repr(C)
+pub struct MtlClearColor {
+    pub red: f64
+    pub green: f64
+    pub blue: f64
+    pub alpha: f64
+}
+
+/// MTLViewport: 48 bytes, alignment 8.
+@derive(Copy) @repr(C)
+pub struct MtlViewport {
+    pub origin_x: f64
+    pub origin_y: f64
+    pub width: f64
+    pub height: f64
+    pub znear: f64
+    pub zfar: f64
+}
+
+/// MTLScissorRect: 32 bytes, alignment 8.
+@derive(Copy) @repr(C)
+pub struct MtlScissorRect {
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+/// NSRange: 16 bytes, alignment 8.
+@derive(Copy) @repr(C)
+pub struct NsRange {
+    pub location: u64
+    pub length: u64
+}
+
+// ---- Metal and Objective-C runtime bindings --------------------------------
+
+@target(os: "macos")
+pub extern service MetalSys {
+    priv fn create_system_default_device() -> Option<MetalObj> = "MTLCreateSystemDefaultDevice"
+    priv fn iosurface_get_id(surface: u64) -> u32 = "IOSurfaceGetID"
+    priv fn iosurface_lookup(csid: u32) -> u64 = "IOSurfaceLookup"
+    priv fn cf_release(cf: u64) = "CFRelease"
+
+    priv fn copy_to_addr(dst: u64, @ptr src: [u8], len: u64) -> u64 = "memcpy"
+    priv fn copy_from_addr(@ptr mut dst: [u8], src: u64, len: u64) -> u64 = "memcpy"
+    priv fn fill_addr(dst: u64, value: i32, len: u64) -> u64 = "memset"
+    priv fn dispatch_data_create(@ptr bytes: [u8], size: u64, queue: u64, destructor: u64) -> Option<MetalObj> = "dispatch_data_create"
+
+    @objc_class("MTLCompileOptions") priv fn compile_options_cls() -> MetalObj
+    @objc("setFastMathEnabled:") priv fn set_fast_math_enabled(obj: MetalObj, enabled: bool)
+    @objc("setLabel:") priv fn set_label(obj: MetalObj, label: MetalObj)
+    @objc("maxThreadgroupMemoryLength") priv fn max_threadgroup_memory(dev: MetalObj) -> u64
+    @objc("supports32BitFloatFiltering") priv fn supports_float_filtering(dev: MetalObj) -> bool
+    @objc_class("NSString") priv fn nsstring_cls() -> MetalObj
+    @objc_class("MTLTextureDescriptor") priv fn texture_desc_cls() -> MetalObj
+    @objc_class("MTLSamplerDescriptor") priv fn sampler_desc_cls() -> MetalObj
+    @objc_class("MTLRenderPipelineDescriptor") priv fn pipeline_desc_cls() -> MetalObj
+    @objc_class("MTLVertexDescriptor") priv fn vertex_desc_cls() -> MetalObj
+    @objc_class("MTLDepthStencilDescriptor") priv fn depth_stencil_desc_cls() -> MetalObj
+    @objc_class("MTLStencilDescriptor") priv fn stencil_desc_cls() -> MetalObj
+    @objc_class("MTLRenderPassDescriptor") priv fn pass_desc_cls() -> MetalObj
+
+    @objc("alloc") priv fn alloc(cls: MetalObj) -> MetalObj
+    @objc("init") priv fn init_obj(obj: MetalObj) -> MetalObj
+    @objc("retain") priv fn retain_obj(obj: MetalObj) -> MetalObj
+    @objc("release") priv fn release(obj: MetalObj)
+    @objc("stringWithUTF8String:") priv fn nsstring_utf8(cls: MetalObj, s: std.ffi.CStr) -> Option<MetalObj>
+    @objc("initWithBytes:length:encoding:") priv fn nsstring_init_bytes(obj: MetalObj, @ptr bytes: [u8], len: u64, encoding: u64) -> Option<MetalObj>
+    @objc("UTF8String") priv fn utf8_string(s: MetalObj) -> u64
+    @objc("lengthOfBytesUsingEncoding:") priv fn encoded_length(s: MetalObj, encoding: u64) -> u64
+    @objc("localizedDescription") priv fn localized_description(obj: MetalObj) -> MetalObj
+
+    @objc("newCommandQueue") priv fn new_command_queue(dev: MetalObj) -> Option<MetalObj>
+    @objc("newBufferWithLength:options:") priv fn new_buffer(dev: MetalObj, length: u64, options: u64) -> Option<MetalObj>
+    @objc("newTextureWithDescriptor:") priv fn new_texture(dev: MetalObj, desc: MetalObj) -> Option<MetalObj>
+    @objc("newTextureWithDescriptor:iosurface:plane:") priv fn new_texture_iosurface(dev: MetalObj, desc: MetalObj, surface: u64, plane: u64) -> Option<MetalObj>
+    @objc("newTextureViewWithPixelFormat:textureType:levels:slices:") priv fn new_texture_view(tex: MetalObj, pixel_format: u64, texture_type: u64, move levels: NsRange, move slices: NsRange) -> Option<MetalObj>
+    @objc("newSamplerStateWithDescriptor:") priv fn new_sampler_state(dev: MetalObj, desc: MetalObj) -> Option<MetalObj>
+    @objc("newDepthStencilStateWithDescriptor:") priv fn new_depth_stencil_state(dev: MetalObj, desc: MetalObj) -> Option<MetalObj>
+    @objc("newLibraryWithSource:options:error:") priv fn new_library(dev: MetalObj, src: MetalObj, options: Option<MetalObj>, @ptr mut err: [u64]) -> Option<MetalObj>
+    @objc("newLibraryWithData:error:") priv fn new_library_with_data(dev: MetalObj, data: MetalObj, @ptr mut err: [u64]) -> Option<MetalObj>
+    @objc("newComputePipelineStateWithFunction:error:") priv fn new_compute_pipeline(dev: MetalObj, f: MetalObj, @ptr mut err: [u64]) -> Option<MetalObj>
+    @objc("newRenderPipelineStateWithDescriptor:error:") priv fn new_render_pipeline(dev: MetalObj, desc: MetalObj, @ptr mut err: [u64]) -> Option<MetalObj>
+    @objc("maxBufferLength") priv fn max_buffer_length(dev: MetalObj) -> u64
+    @objc("supportsRaytracing") priv fn supports_raytracing(dev: MetalObj) -> bool
+    @objc("supportsTextureSampleCount:") priv fn supports_sample_count(dev: MetalObj, count: u64) -> bool
+    @objc("supportsFamily:") priv fn supports_gpu_family(dev: MetalObj, family: i64) -> bool
+
+    @objc("newFunctionWithName:") priv fn new_function(lib: MetalObj, name: MetalObj) -> Option<MetalObj>
+
+    @objc("contents") priv fn contents(buf: MetalObj) -> std.ffi.Ptr<u8>
+    @objc("length") priv fn buffer_length(buf: MetalObj) -> u64
+
+    @objc("iosurface") priv fn texture_iosurface(tex: MetalObj) -> u64
+    @objc("iosurfacePlane") priv fn texture_iosurface_plane(tex: MetalObj) -> u64
+    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:") priv fn texture_get_bytes(tex: MetalObj, @ptr mut out: [u8], row: u64, move reg: MtlRegion, level: u64)
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:") priv fn texture_replace_region(tex: MetalObj, move reg: MtlRegion, level: u64, @ptr bytes: [u8], row: u64)
+
+    @objc("setTextureType:") priv fn set_texture_type(obj: MetalObj, value: u64)
+    @objc("setPixelFormat:") priv fn set_pixel_format(obj: MetalObj, value: u64)
+    @objc("setWidth:") priv fn set_width(obj: MetalObj, value: u64)
+    @objc("setHeight:") priv fn set_height(obj: MetalObj, value: u64)
+    @objc("setDepth:") priv fn set_depth(obj: MetalObj, value: u64)
+    @objc("setArrayLength:") priv fn set_array_length(obj: MetalObj, value: u64)
+    @objc("setMipmapLevelCount:") priv fn set_mipmap_level_count(obj: MetalObj, value: u64)
+    @objc("setSampleCount:") priv fn set_sample_count(obj: MetalObj, value: u64)
+    @objc("setStorageMode:") priv fn set_storage_mode(obj: MetalObj, value: u64)
+    @objc("setUsage:") priv fn set_usage(obj: MetalObj, value: u64)
+
+    @objc("setMinFilter:") priv fn set_min_filter(obj: MetalObj, value: u64)
+    @objc("setMagFilter:") priv fn set_mag_filter(obj: MetalObj, value: u64)
+    @objc("setMipFilter:") priv fn set_mip_filter(obj: MetalObj, value: u64)
+    @objc("setSAddressMode:") priv fn set_s_address_mode(obj: MetalObj, value: u64)
+    @objc("setTAddressMode:") priv fn set_t_address_mode(obj: MetalObj, value: u64)
+    @objc("setRAddressMode:") priv fn set_r_address_mode(obj: MetalObj, value: u64)
+    @objc("setLodMinClamp:") priv fn set_lod_min_clamp(obj: MetalObj, value: f32)
+    @objc("setLodMaxClamp:") priv fn set_lod_max_clamp(obj: MetalObj, value: f32)
+    @objc("setCompareFunction:") priv fn set_compare_function(obj: MetalObj, value: u64)
+    @objc("setMaxAnisotropy:") priv fn set_max_anisotropy(obj: MetalObj, value: u64)
+
+    @objc("setVertexFunction:") priv fn set_vertex_function(obj: MetalObj, f: MetalObj)
+    @objc("setFragmentFunction:") priv fn set_fragment_function(obj: MetalObj, f: MetalObj)
+    @objc("colorAttachments") priv fn color_attachments(rpdesc: MetalObj) -> MetalObj
+    @objc("objectAtIndexedSubscript:") priv fn object_at_indexed_subscript(obj: MetalObj, index: u64) -> MetalObj
+    @objc("setBlendingEnabled:") priv fn set_blending_enabled(obj: MetalObj, enabled: bool)
+    @objc("setSourceRGBBlendFactor:") priv fn set_source_rgb_blend_factor(obj: MetalObj, value: u64)
+    @objc("setDestinationRGBBlendFactor:") priv fn set_destination_rgb_blend_factor(obj: MetalObj, value: u64)
+    @objc("setRgbBlendOperation:") priv fn set_rgb_blend_operation(obj: MetalObj, value: u64)
+    @objc("setSourceAlphaBlendFactor:") priv fn set_source_alpha_blend_factor(obj: MetalObj, value: u64)
+    @objc("setDestinationAlphaBlendFactor:") priv fn set_destination_alpha_blend_factor(obj: MetalObj, value: u64)
+    @objc("setAlphaBlendOperation:") priv fn set_alpha_blend_operation(obj: MetalObj, value: u64)
+    @objc("setWriteMask:") priv fn set_write_mask(obj: MetalObj, mask: u64)
+    @objc("setDepthAttachmentPixelFormat:") priv fn set_depth_attachment_pixel_format(obj: MetalObj, value: u64)
+    @objc("setStencilAttachmentPixelFormat:") priv fn set_stencil_attachment_pixel_format(obj: MetalObj, value: u64)
+    @objc("setRasterSampleCount:") priv fn set_raster_sample_count(obj: MetalObj, value: u64)
+    @objc("setVertexDescriptor:") priv fn set_vertex_descriptor(obj: MetalObj, desc: MetalObj)
+    @objc("attributes") priv fn vertex_attributes(desc: MetalObj) -> MetalObj
+    @objc("layouts") priv fn vertex_layouts(desc: MetalObj) -> MetalObj
+    @objc("setFormat:") priv fn set_format(obj: MetalObj, fmt: u64)
+    @objc("setOffset:") priv fn set_offset(obj: MetalObj, value: u64)
+    @objc("setBufferIndex:") priv fn set_buffer_index(obj: MetalObj, value: u64)
+    @objc("setStride:") priv fn set_stride(obj: MetalObj, value: u64)
+    @objc("setStepFunction:") priv fn set_step_function(obj: MetalObj, value: u64)
+
+    @objc("setDepthCompareFunction:") priv fn set_depth_compare_function(obj: MetalObj, value: u64)
+    @objc("setDepthWriteEnabled:") priv fn set_depth_write_enabled(obj: MetalObj, enabled: bool)
+    @objc("frontFaceStencil") priv fn front_face_stencil(dsdesc: MetalObj) -> MetalObj
+    @objc("backFaceStencil") priv fn back_face_stencil(dsdesc: MetalObj) -> MetalObj
+    @objc("setStencilCompareFunction:") priv fn set_stencil_compare_function(obj: MetalObj, value: u64)
+    @objc("setStencilFailureOperation:") priv fn set_stencil_failure_operation(obj: MetalObj, value: u64)
+    @objc("setDepthFailureOperation:") priv fn set_depth_failure_operation(obj: MetalObj, value: u64)
+    @objc("setDepthStencilPassOperation:") priv fn set_depth_stencil_pass_operation(obj: MetalObj, value: u64)
+    @objc("setReadMask:") priv fn set_read_mask(obj: MetalObj, mask: u32)
+
+    @objc("renderPassDescriptor") priv fn render_pass_descriptor(cls: MetalObj) -> MetalObj
+    @objc("depthAttachment") priv fn depth_attachment(rpd: MetalObj) -> MetalObj
+    @objc("stencilAttachment") priv fn stencil_attachment(rpd: MetalObj) -> MetalObj
+    @objc("setTexture:") priv fn set_texture(obj: MetalObj, tex: MetalObj)
+    @objc("setResolveTexture:") priv fn set_resolve_texture(obj: MetalObj, tex: MetalObj)
+    @objc("setLoadAction:") priv fn set_load_action(obj: MetalObj, value: u64)
+    @objc("setStoreAction:") priv fn set_store_action(obj: MetalObj, value: u64)
+    @objc("setClearColor:") priv fn set_clear_color(obj: MetalObj, move c: MtlClearColor)
+    @objc("setClearDepth:") priv fn set_clear_depth(obj: MetalObj, value: f64)
+    @objc("setClearStencil:") priv fn set_clear_stencil(obj: MetalObj, value: u32)
+
+    @objc("maxTotalThreadsPerThreadgroup") priv fn max_total_threads_per_threadgroup(pipe: MetalObj) -> u64
+
+    @objc("commandBuffer") priv fn command_buffer(queue: MetalObj) -> Option<MetalObj>
+    @objc("computeCommandEncoder") priv fn compute_encoder(cmd: MetalObj) -> Option<MetalObj>
+    @objc("renderCommandEncoderWithDescriptor:") priv fn render_encoder(cmd: MetalObj, desc: MetalObj) -> Option<MetalObj>
+    @objc("blitCommandEncoder") priv fn blit_encoder(cmd: MetalObj) -> Option<MetalObj>
+    @objc("addCompletedHandler:") priv fn add_completed_handler(cmd: MetalObj, handler: objc.ObjcBlock<fn(u64) -> ()>)
+    @objc("presentDrawable:") priv fn present_drawable(cmd: MetalObj, drawable: MetalObj)
+    @objc("commit") priv fn commit(cmd: MetalObj)
+    @objc("waitUntilCompleted") priv fn wait_until_completed(cmd: MetalObj)
+    @objc("status") priv fn command_buffer_status(cmd: MetalObj) -> u64
+    @objc("error") priv fn command_buffer_error(cmd: MetalObj) -> Option<MetalObj>
+    @objc("GPUStartTime") priv fn gpu_start_time(cmd: MetalObj) -> f64
+    @objc("GPUEndTime") priv fn gpu_end_time(cmd: MetalObj) -> f64
+    @objc_block("repeatable") priv fn completion_block(f: u64 -> ()) -> objc.ObjcBlock<fn(u64) -> ()>
+
+    @objc("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:") priv fn blit_copy_buffer(enc: MetalObj, src: MetalObj, src_offset: u64, dst: MetalObj, dst_offset: u64, size: u64)
+    @objc("fillBuffer:range:value:") priv fn blit_fill_buffer(enc: MetalObj, buf: MetalObj, move range: NsRange, value: u8)
+    @objc("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:") priv fn blit_copy_buffer_to_texture(enc: MetalObj, src: MetalObj, src_offset: u64, src_row: u64, src_image: u64, move size: MtlSize, dst: MetalObj, slice: u64, level: u64, move origin: MtlOrigin)
+    @objc("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:") priv fn blit_copy_texture_to_buffer(enc: MetalObj, src: MetalObj, slice: u64, level: u64, move origin: MtlOrigin, move size: MtlSize, dst: MetalObj, dst_offset: u64, dst_row: u64, dst_image: u64)
+    @objc("copyFromTexture:toTexture:") priv fn blit_copy_texture(enc: MetalObj, src: MetalObj, dst: MetalObj)
+    @objc("endEncoding") priv fn end_encoding(enc: MetalObj)
+
+    @objc("setComputePipelineState:") priv fn set_compute_pipeline_state(enc: MetalObj, pipe: MetalObj)
+    @objc("setBuffer:offset:atIndex:") priv fn set_buffer(enc: MetalObj, buf: MetalObj, offset: u64, index: u64)
+    @objc("setBytes:length:atIndex:") priv fn set_bytes(enc: MetalObj, @ptr bytes: [u8], len: u64, index: u64)
+    @objc("setTexture:atIndex:") priv fn set_texture_at_index(enc: MetalObj, tex: MetalObj, index: u64)
+    @objc("setSamplerState:atIndex:") priv fn set_sampler_state_at_index(enc: MetalObj, sampler: MetalObj, index: u64)
+    @objc("dispatchThreadgroups:threadsPerThreadgroup:") priv fn dispatch_threadgroups(enc: MetalObj, move groups: MtlSize, move threads: MtlSize)
+    @objc("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:") priv fn dispatch_threadgroups_indirect(enc: MetalObj, buf: MetalObj, offset: u64, move threads: MtlSize)
+    @objc("memoryBarrierWithScope:") priv fn memory_barrier_with_scope(enc: MetalObj, scope: u64)
+
+    @objc("setRenderPipelineState:") priv fn set_render_pipeline_state(enc: MetalObj, pipe: MetalObj)
+    @objc("setDepthStencilState:") priv fn set_depth_stencil_state(enc: MetalObj, state: MetalObj)
+    @objc("setStencilReferenceValue:") priv fn set_stencil_reference_value(enc: MetalObj, value: u32)
+    @objc("setCullMode:") priv fn set_cull_mode(enc: MetalObj, mode: u64)
+    @objc("setDepthBias:slopeScale:clamp:") priv fn set_depth_bias(enc: MetalObj, depth_bias: f32, slope_scale: f32, clamp: f32)
+    @objc("setDepthClipMode:") priv fn set_depth_clip_mode(enc: MetalObj, mode: u64)
+    @objc("setFrontFacingWinding:") priv fn set_front_facing_winding(enc: MetalObj, winding: u64)
+    @objc("setViewport:") priv fn set_viewport(enc: MetalObj, move vp: MtlViewport)
+    @objc("setScissorRect:") priv fn set_scissor_rect(enc: MetalObj, move rect: MtlScissorRect)
+    @objc("setVertexBuffer:offset:atIndex:") priv fn set_vertex_buffer(enc: MetalObj, buf: MetalObj, offset: u64, index: u64)
+    @objc("setFragmentBuffer:offset:atIndex:") priv fn set_fragment_buffer(enc: MetalObj, buf: MetalObj, offset: u64, index: u64)
+    @objc("setVertexBytes:length:atIndex:") priv fn set_vertex_bytes(enc: MetalObj, @ptr bytes: [u8], len: u64, index: u64)
+    @objc("setFragmentBytes:length:atIndex:") priv fn set_fragment_bytes(enc: MetalObj, @ptr bytes: [u8], len: u64, index: u64)
+    @objc("setVertexTexture:atIndex:") priv fn set_vertex_texture(enc: MetalObj, tex: MetalObj, index: u64)
+    @objc("setFragmentTexture:atIndex:") priv fn set_fragment_texture(enc: MetalObj, tex: MetalObj, index: u64)
+    @objc("setVertexSamplerState:atIndex:") priv fn set_vertex_sampler_state(enc: MetalObj, sampler: MetalObj, index: u64)
+    @objc("setFragmentSamplerState:atIndex:") priv fn set_fragment_sampler_state(enc: MetalObj, sampler: MetalObj, index: u64)
+    @objc("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:") priv fn draw_primitives(enc: MetalObj, prim: u64, vertex_start: u64, vertex_count: u64, instance_count: u64, base_instance: u64)
+    @objc("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:") priv fn draw_indexed_primitives(enc: MetalObj, prim: u64, index_count: u64, index_type: u64, index_buffer: MetalObj, index_offset: u64, instance_count: u64, base_vertex: i64, base_instance: u64)
+    @objc("drawPrimitives:indirectBuffer:indirectBufferOffset:") priv fn draw_primitives_indirect(enc: MetalObj, prim: u64, buf: MetalObj, offset: u64)
+    @objc("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:") priv fn draw_indexed_primitives_indirect(enc: MetalObj, prim: u64, index_type: u64, index_buffer: MetalObj, index_offset: u64, indirect_buffer: MetalObj, indirect_offset: u64)
+
+    @objc("setDevice:") priv fn layer_set_device(layer: MetalObj, dev: MetalObj)
+    @objc("setDrawableSize:") priv fn layer_set_drawable_size(layer: MetalObj, move size: objc.CgSize)
+    @objc("setDisplaySyncEnabled:") priv fn layer_set_display_sync_enabled(layer: MetalObj, enabled: bool)
+    @objc("setFramebufferOnly:") priv fn layer_set_framebuffer_only(layer: MetalObj, enabled: bool)
+    @objc("nextDrawable") priv fn layer_next_drawable(layer: MetalObj) -> Option<MetalObj>
+    @objc("texture") priv fn drawable_texture(drawable: MetalObj) -> MetalObj
+    @objc("present") priv fn drawable_present(drawable: MetalObj)
+}
+
+// ---- Pure gpu-to-Metal mappings --------------------------------------------
+
+@inline
+priv fn mtl_pixel_format(f: gpu.TextureFormat) -> u64 {
+    match f {
+        .R8Unorm => MTL_PIXEL_FORMAT_R8_UNORM
+        .Rg8Uint => MTL_PIXEL_FORMAT_RG8_UINT
+        .R16Float => MTL_PIXEL_FORMAT_R16_FLOAT
+        .Rgba8Unorm => MTL_PIXEL_FORMAT_RGBA8_UNORM
+        .Rgba8UnormSrgb => MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB
+        .Bgra8Unorm => MTL_PIXEL_FORMAT_BGRA8_UNORM
+        .Bgra8UnormSrgb => MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB
+        .Rgba16Float => MTL_PIXEL_FORMAT_RGBA16_FLOAT
+        .Rgba32Float => MTL_PIXEL_FORMAT_RGBA32_FLOAT
+        .Depth32Float => MTL_PIXEL_FORMAT_DEPTH32_FLOAT
+        .Rg8Unorm => MTL_PIXEL_FORMAT_RG8_UNORM
+        .R16Uint => MTL_PIXEL_FORMAT_R16_UINT
+        .Rg16Float => MTL_PIXEL_FORMAT_RG16_FLOAT
+        .Rgba16Uint => MTL_PIXEL_FORMAT_RGBA16_UINT
+        .R32Float => MTL_PIXEL_FORMAT_R32_FLOAT
+        .R32Uint => MTL_PIXEL_FORMAT_R32_UINT
+        .R32Sint => MTL_PIXEL_FORMAT_R32_SINT
+        .Rg32Float => MTL_PIXEL_FORMAT_RG32_FLOAT
+        .Rg32Uint => MTL_PIXEL_FORMAT_RG32_UINT
+        .Rgba32Uint => MTL_PIXEL_FORMAT_RGBA32_UINT
+        .Rgb10A2Unorm => MTL_PIXEL_FORMAT_RGB10A2_UNORM
+        .Rg11B10Float => MTL_PIXEL_FORMAT_RG11B10_FLOAT
+        .Depth16Unorm => MTL_PIXEL_FORMAT_DEPTH16_UNORM
+        .Stencil8 => MTL_PIXEL_FORMAT_STENCIL8
+        .Depth32FloatStencil8 => MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+    }
+}
+
+@inline
+priv fn mtl_texture_type(d: gpu.TextureDimension, samples: u32) -> u64 {
+    if d is .D2 && samples > 1u32 { return MTL_TEXTURE_TYPE_2D_MULTISAMPLE }
+    match d {
+        .D1 => MTL_TEXTURE_TYPE_1D
+        .D2 => MTL_TEXTURE_TYPE_2D
+        .D2Array => MTL_TEXTURE_TYPE_2D_ARRAY
+        .D3 => MTL_TEXTURE_TYPE_3D
+        .Cube => MTL_TEXTURE_TYPE_CUBE
+    }
+}
+
+@inline
+priv fn mtl_texture_usage(u: gpu.TextureUsage) -> u64 {
+    let b = u.bits
+    let out = 0u64
+    if (b & gpu.TEX_SAMPLED) != 0u32 { out |= MTL_TEXTURE_USAGE_SHADER_READ }
+    if (b & gpu.TEX_STORAGE) != 0u32 { out |= MTL_TEXTURE_USAGE_SHADER_WRITE }
+    if (b & gpu.TEX_RENDER_ATTACHMENT) != 0u32 { out |= MTL_TEXTURE_USAGE_RENDER_TARGET }
+    out
+}
+
+@inline
+priv fn mtl_load_action(op: gpu.LoadOp) -> u64 {
+    match op {
+        .Load => MTL_LOAD_ACTION_LOAD
+        .Clear => MTL_LOAD_ACTION_CLEAR
+    }
+}
+
+@inline
+priv fn mtl_store_action(op: gpu.StoreOp) -> u64 {
+    match op {
+        .Store => MTL_STORE_ACTION_STORE
+        .Discard => MTL_STORE_ACTION_DONT_CARE
+    }
+}
+
+@inline
+priv fn mtl_compare_fn(op: gpu.CompareOp) -> u64 {
+    match op {
+        .Never => MTL_COMPARE_FUNCTION_NEVER
+        .Less => MTL_COMPARE_FUNCTION_LESS
+        .Equal => MTL_COMPARE_FUNCTION_EQUAL
+        .LessEqual => MTL_COMPARE_FUNCTION_LESS_EQUAL
+        .Greater => MTL_COMPARE_FUNCTION_GREATER
+        .NotEqual => MTL_COMPARE_FUNCTION_NOT_EQUAL
+        .GreaterEqual => MTL_COMPARE_FUNCTION_GREATER_EQUAL
+        .Always => MTL_COMPARE_FUNCTION_ALWAYS
+    }
+}
+
+@inline
+priv fn mtl_stencil_op(op: gpu.StencilOp) -> u64 {
+    match op {
+        .Keep => MTL_STENCIL_OPERATION_KEEP
+        .Zero => MTL_STENCIL_OPERATION_ZERO
+        .Replace => MTL_STENCIL_OPERATION_REPLACE
+        .Invert => MTL_STENCIL_OPERATION_INVERT
+        .IncrementClamp => MTL_STENCIL_OPERATION_INCREMENT_CLAMP
+        .DecrementClamp => MTL_STENCIL_OPERATION_DECREMENT_CLAMP
+        .IncrementWrap => MTL_STENCIL_OPERATION_INCREMENT_WRAP
+        .DecrementWrap => MTL_STENCIL_OPERATION_DECREMENT_WRAP
+    }
+}
+
+@inline
+priv fn mtl_primitive_type(t: gpu.PrimitiveTopology) -> u64 {
+    match t {
+        .TriangleList => MTL_PRIMITIVE_TYPE_TRIANGLE
+        .TriangleStrip => MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP
+        .LineList => MTL_PRIMITIVE_TYPE_LINE
+        .LineStrip => MTL_PRIMITIVE_TYPE_LINE_STRIP
+        .PointList => MTL_PRIMITIVE_TYPE_POINT
+    }
+}
+
+@inline
+priv fn mtl_index_type(f: gpu.IndexFormat) -> u64 {
+    match f {
+        .U16 => MTL_INDEX_TYPE_UINT16
+        .U32 => MTL_INDEX_TYPE_UINT32
+    }
+}
+
+@inline
+priv fn mtl_cull_mode(c: gpu.CullMode) -> u64 {
+    match c {
+        .None => MTL_CULL_MODE_NONE
+        .Front => MTL_CULL_MODE_FRONT
+        .Back => MTL_CULL_MODE_BACK
+    }
+}
+
+@inline
+priv fn mtl_winding(f: gpu.FrontFace) -> u64 {
+    match f {
+        .Ccw => MTL_WINDING_COUNTER_CLOCKWISE
+        .Cw => MTL_WINDING_CLOCKWISE
+    }
+}
+
+@inline
+priv fn mtl_blend_factor(f: gpu.BlendFactor) -> u64 {
+    match f {
+        .Zero => MTL_BLEND_FACTOR_ZERO
+        .One => MTL_BLEND_FACTOR_ONE
+        .Src => MTL_BLEND_FACTOR_SOURCE_COLOR
+        .OneMinusSrc => MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_COLOR
+        .SrcAlpha => MTL_BLEND_FACTOR_SOURCE_ALPHA
+        .OneMinusSrcAlpha => MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA
+        .Dst => MTL_BLEND_FACTOR_DESTINATION_COLOR
+        .OneMinusDst => MTL_BLEND_FACTOR_ONE_MINUS_DESTINATION_COLOR
+        .DstAlpha => MTL_BLEND_FACTOR_DESTINATION_ALPHA
+        .OneMinusDstAlpha => MTL_BLEND_FACTOR_ONE_MINUS_DESTINATION_ALPHA
+        .SrcAlphaSaturated => MTL_BLEND_FACTOR_SOURCE_ALPHA_SATURATED
+    }
+}
+
+@inline
+priv fn mtl_blend_op(op: gpu.BlendOp) -> u64 {
+    match op {
+        .Add => MTL_BLEND_OPERATION_ADD
+        .Subtract => MTL_BLEND_OPERATION_SUBTRACT
+        .ReverseSubtract => MTL_BLEND_OPERATION_REVERSE_SUBTRACT
+        .Min => MTL_BLEND_OPERATION_MIN
+        .Max => MTL_BLEND_OPERATION_MAX
+    }
+}
+
+@inline
+priv fn mtl_color_write_mask(mask: u32) -> u64 {
+    let out = 0u64
+    if (mask & gpu.COLOR_WRITE_R) != 0u32 { out |= MTL_COLOR_WRITE_MASK_RED }
+    if (mask & gpu.COLOR_WRITE_G) != 0u32 { out |= MTL_COLOR_WRITE_MASK_GREEN }
+    if (mask & gpu.COLOR_WRITE_B) != 0u32 { out |= MTL_COLOR_WRITE_MASK_BLUE }
+    if (mask & gpu.COLOR_WRITE_A) != 0u32 { out |= MTL_COLOR_WRITE_MASK_ALPHA }
+    out
+}
+
+@inline
+priv fn mtl_vertex_format(f: gpu.VertexFormat) -> u64 {
+    match f {
+        .Float32 => MTL_VERTEX_FORMAT_FLOAT
+        .Float32x2 => MTL_VERTEX_FORMAT_FLOAT2
+        .Float32x3 => MTL_VERTEX_FORMAT_FLOAT3
+        .Float32x4 => MTL_VERTEX_FORMAT_FLOAT4
+        .Uint32 => MTL_VERTEX_FORMAT_UINT
+        .Uint32x2 => MTL_VERTEX_FORMAT_UINT2
+        .Uint32x4 => MTL_VERTEX_FORMAT_UINT4
+        .Sint32 => MTL_VERTEX_FORMAT_INT
+        .Unorm8x4 => MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED
+        .Float16x2 => MTL_VERTEX_FORMAT_HALF2
+        .Float16x4 => MTL_VERTEX_FORMAT_HALF4
+        .Uint8x4 => MTL_VERTEX_FORMAT_UCHAR4
+        .Sint8x4 => MTL_VERTEX_FORMAT_CHAR4
+        .Snorm8x4 => MTL_VERTEX_FORMAT_CHAR4_NORMALIZED
+        .Uint16x2 => MTL_VERTEX_FORMAT_USHORT2
+        .Uint16x4 => MTL_VERTEX_FORMAT_USHORT4
+        .Sint16x2 => MTL_VERTEX_FORMAT_SHORT2
+        .Sint16x4 => MTL_VERTEX_FORMAT_SHORT4
+        .Unorm16x2 => MTL_VERTEX_FORMAT_USHORT2_NORMALIZED
+        .Unorm16x4 => MTL_VERTEX_FORMAT_USHORT4_NORMALIZED
+        .Snorm16x2 => MTL_VERTEX_FORMAT_SHORT2_NORMALIZED
+        .Snorm16x4 => MTL_VERTEX_FORMAT_SHORT4_NORMALIZED
+        .Sint32x2 => MTL_VERTEX_FORMAT_INT2
+        .Sint32x3 => MTL_VERTEX_FORMAT_INT3
+        .Sint32x4 => MTL_VERTEX_FORMAT_INT4
+        .Uint32x3 => MTL_VERTEX_FORMAT_UINT3
+        .Unorm10_10_10_2 => MTL_VERTEX_FORMAT_UINT1010102_NORMALIZED
+    }
+}
+
+@inline
+priv fn mtl_vertex_step_fn(m: gpu.VertexStepMode) -> u64 {
+    match m {
+        .Vertex => MTL_VERTEX_STEP_FUNCTION_PER_VERTEX
+        .Instance => MTL_VERTEX_STEP_FUNCTION_PER_INSTANCE
+    }
+}
+
+@inline
+priv fn mtl_filter_mode(f: gpu.FilterMode) -> u64 {
+    match f {
+        .Nearest => MTL_SAMPLER_MIN_MAG_FILTER_NEAREST
+        .Linear => MTL_SAMPLER_MIN_MAG_FILTER_LINEAR
+    }
+}
+
+@inline
+priv fn mtl_mip_filter(f: gpu.FilterMode) -> u64 {
+    match f {
+        .Nearest => MTL_SAMPLER_MIP_FILTER_NEAREST
+        .Linear => MTL_SAMPLER_MIP_FILTER_LINEAR
+    }
+}
+
+@inline
+priv fn mtl_address_mode(m: gpu.AddressMode) -> u64 {
+    match m {
+        .ClampToEdge => MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+        .Repeat => MTL_SAMPLER_ADDRESS_MODE_REPEAT
+        .MirrorRepeat => MTL_SAMPLER_ADDRESS_MODE_MIRROR_REPEAT
+    }
+}
+
+@inline
+priv fn mtl_barrier_scope(s: gpu.BarrierScope) -> u64 {
+    match s {
+        .Buffers => MTL_BARRIER_SCOPE_BUFFERS
+        .Textures => MTL_BARRIER_SCOPE_TEXTURES
+        .RenderTargets => MTL_BARRIER_SCOPE_RENDER_TARGETS
+        .All => MTL_BARRIER_SCOPE_BUFFERS | MTL_BARRIER_SCOPE_TEXTURES | MTL_BARRIER_SCOPE_RENDER_TARGETS
+    }
+}

@@ -1,0 +1,2791 @@
+/// Shared GPU runtime conformance suite exercised unchanged by Gpu.Sim and the native GPU providers.
+namespace gpu_runtime
+
+priv struct ShaderSuite {
+    priv format: gpu.ShaderFormat
+    priv fast_math: bool = true
+    priv executes_shaders: bool
+    priv cs_entry: str
+    priv vs_entry: str
+    priv fs_entry: str
+    priv backend: gpu.BackendKind
+}
+
+priv fn conformance_u32_bytes(values: [u32]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(values.len() * 4u64)
+    for value in values {
+        out.push_u32_le(value)
+    }
+    out.into_vec()
+}
+
+priv fn conformance_quad_uniform(r: f32, g: f32, b: f32, a: f32, depth: f32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    out.push_u32_le(r.to_bits())
+    out.push_u32_le(g.to_bits())
+    out.push_u32_le(b.to_bits())
+    out.push_u32_le(a.to_bits())
+    out.push_u32_le(depth.to_bits())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.into_vec()
+}
+
+priv fn conformance_pixel_is(bytes: [u8], offset: u64, r: u8, g: u8, b: u8, a: u8) -> bool {
+    if offset + 4u64 > bytes.len() {
+        return false
+    }
+    bytes[offset] == r && bytes[offset + 1u64] == g && bytes[offset + 2u64] == b && bytes[offset + 3u64] == a
+}
+
+priv fn conformance_near_u8(got: u8, want: u8) -> bool {
+    if got >= want {
+        got - want <= 1u8
+    } else {
+        want - got <= 1u8
+    }
+}
+
+priv fn conformance_require_gpu_value(value: Option<str>) -> bool {
+    match value {
+        .Some(v) => v == "1" || std.text.eq_ignore_ascii_case(v, "true"),
+        .None => false,
+    }
+}
+
+priv fn conformance_vec_add_bytes(suite: ShaderSuite) -> Vec<u8> {
+    if suite.format is .Spirv {
+        spv_to_bytes(SPV_VEC_ADD)
+    } else {
+        std.bytes.of_str(MSL_VEC_ADD)
+    }
+}
+
+priv fn conformance_atomic_bytes(suite: ShaderSuite) -> Vec<u8> {
+    if suite.format is .Spirv {
+        spv_to_bytes(SPV_ATOMIC_SUM)
+    } else {
+        std.bytes.of_str(MSL_ATOMIC_SUM)
+    }
+}
+
+priv fn conformance_push_bytes(suite: ShaderSuite) -> Vec<u8> {
+    if suite.format is .Spirv {
+        spv_to_bytes(SPV_PUSH_SCALE)
+    } else {
+        std.bytes.of_str(MSL_PUSH_SCALE)
+    }
+}
+
+priv fn conformance_storage_tex_bytes(suite: ShaderSuite) -> Vec<u8> {
+    if suite.format is .Spirv {
+        spv_to_bytes(SPV_STORAGE_TEX)
+    } else {
+        std.bytes.of_str(MSL_STORAGE_TEX)
+    }
+}
+
+priv fn conformance_quad_vs_bytes(suite: ShaderSuite) -> Vec<u8> {
+    if suite.format is .Spirv {
+        spv_to_bytes(SPV_QUAD_VS)
+    } else {
+        std.bytes.of_str(MSL_QUAD)
+    }
+}
+
+priv fn conformance_quad_fs_bytes(suite: ShaderSuite) -> Vec<u8> {
+    if suite.format is .Spirv {
+        spv_to_bytes(SPV_QUAD_FS)
+    } else {
+        std.bytes.of_str(MSL_QUAD)
+    }
+}
+
+priv fn conformance_mrt_vs_bytes(suite: ShaderSuite) -> Vec<u8> {
+    if suite.format is .Spirv {
+        spv_to_bytes(SPV_QUAD_VS)
+    } else {
+        std.bytes.of_str(MSL_MRT)
+    }
+}
+
+priv fn conformance_mrt_fs_bytes(suite: ShaderSuite) -> Vec<u8> {
+    if suite.format is .Spirv {
+        spv_to_bytes(SPV_MRT_FS)
+    } else {
+        std.bytes.of_str(MSL_MRT)
+    }
+}
+
+priv fn conformance_sample_vs_bytes(suite: ShaderSuite) -> Vec<u8> {
+    if suite.format is .Spirv {
+        spv_to_bytes(SPV_QUAD_VS)
+    } else {
+        std.bytes.of_str(MSL_SAMPLE)
+    }
+}
+
+priv fn conformance_sample_fs_bytes(suite: ShaderSuite) -> Vec<u8> {
+    if suite.format is .Spirv {
+        spv_to_bytes(SPV_SAMPLE_FS)
+    } else {
+        std.bytes.of_str(MSL_SAMPLE)
+    }
+}
+
+priv fn conformance_flat_vs_bytes(suite: ShaderSuite) -> Vec<u8> {
+    if suite.format is .Spirv {
+        spv_to_bytes(SPV_QUAD_VS)
+    } else {
+        std.bytes.of_str(MSL_FLAT)
+    }
+}
+
+priv fn conformance_flat_fs_bytes(suite: ShaderSuite) -> Vec<u8> {
+    if suite.format is .Spirv {
+        spv_to_bytes(SPV_FLAT_FS)
+    } else {
+        std.bytes.of_str(MSL_FLAT)
+    }
+}
+
+priv fn conformance_read_bytes(buf: gpu.Buffer, len: u64) -> Vec<u8> needs { gpu.Gpu } fails { gpu.Error } {
+    let bytes: Vec<u8> = Vec.filled(len, 0u8)
+    let got = gpu.Gpu.read_buffer(buf, 0u64, mut bytes)?
+    assert got == len
+    bytes
+}
+
+priv fn conformance_read_u32s(buf: gpu.Buffer, count: u64) -> Vec<u32> needs { gpu.Gpu } fails { gpu.Error } {
+    let bytes = conformance_read_bytes(buf, count * 4u64)?
+    let out: Vec<u32> = Vec.with_capacity<u32>(count)
+    for i in 0..count {
+        out.push(std.bytes.load_u32_le(bytes.view_of(), i * 4u64))
+    }
+    out
+}
+
+priv fn conformance_compute_pipeline(
+    suite: ShaderSuite,
+    bytes: [u8],
+    desc: gpu.ComputePipelineDesc,
+) -> gpu.ComputePipeline needs { gpu.Gpu } fails { gpu.Error } {
+    let shader = gpu.Gpu.compile_shader_with(gpu.ShaderDesc {
+        format: suite.format, fast_math: suite.fast_math, label: "compute",
+    }, bytes)?
+    defer gpu.Gpu.destroy_shader(move shader)
+    let pipe = gpu.Gpu.create_compute_pipeline_with(shader, suite.cs_entry, desc)?
+    pipe
+}
+
+priv fn conformance_graphics_pipeline(
+    suite: ShaderSuite,
+    vs_bytes: [u8],
+    fs_bytes: [u8],
+    color_targets: [gpu.ColorTargetState],
+    desc: gpu.GraphicsPipelineDesc,
+) -> gpu.Pipeline needs { gpu.Gpu } fails { gpu.Error } {
+    let vs_shader = gpu.Gpu.compile_shader(suite.format, vs_bytes)?
+    defer gpu.Gpu.destroy_shader(move vs_shader)
+    let fs_shader = gpu.Gpu.compile_shader(suite.format, fs_bytes)?
+    defer gpu.Gpu.destroy_shader(move fs_shader)
+    let vertex_buffers: [gpu.VertexBufferLayout] = []
+    let vertex_attrs: [gpu.VertexAttribute] = []
+    let pipe = gpu.Gpu.create_graphics_pipeline(
+        vs_shader,
+        suite.vs_entry,
+        fs_shader,
+        suite.fs_entry,
+        color_targets,
+        vertex_buffers,
+        vertex_attrs,
+        desc,
+    )?
+    pipe
+}
+
+priv fn conformance_abort_compute_pass(move pass: gpu.ComputePass) needs { gpu.Gpu } {
+    let outcome: Result<gpu.Encoder, gpu.Error> = try {
+        Result.Ok(gpu.Gpu.end_compute(move pass)?)
+    } catch { e => Result.Err(e) }
+    match outcome {
+        .Ok(enc) => gpu.Gpu.discard_encoder(move enc),
+        .Err(_) => {},
+    }
+}
+
+priv fn conformance_abort_render_builder(move builder: gpu.RenderPassBuilder) needs { gpu.Gpu } {
+    let enc = gpu.Gpu.discard_render_builder(move builder)
+    gpu.Gpu.discard_encoder(move enc)
+}
+
+priv fn conformance_abort_render_pass(move pass: gpu.RenderPass) needs { gpu.Gpu } {
+    let outcome: Result<gpu.Encoder, gpu.Error> = try {
+        Result.Ok(gpu.Gpu.end_render(move pass)?)
+    } catch { e => Result.Err(e) }
+    match outcome {
+        .Ok(enc) => gpu.Gpu.discard_encoder(move enc),
+        .Err(_) => {},
+    }
+}
+
+priv fn conformance_vec_add_group(
+    a: gpu.Buffer,
+    b: gpu.Buffer,
+    out: gpu.Buffer,
+    len: u64,
+) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let builder = gpu.Gpu.begin_bind_group()?
+    let failure: Option<gpu.Error> = try {
+        gpu.Gpu.bind_buffer(mut builder, 0u32, a, 0u64, len)?
+        gpu.Gpu.bind_buffer(mut builder, 1u32, b, 0u64, len)?
+        gpu.Gpu.bind_buffer(mut builder, 2u32, out, 0u64, len)?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match failure {
+        .Some(e) => {
+            gpu.Gpu.discard_bind_group(move builder)
+            fail e
+        },
+        .None => {
+            let group = gpu.Gpu.build_bind_group(move builder)?
+            group
+        },
+    }
+}
+
+priv fn conformance_atomic_group(input: gpu.Buffer, sum: gpu.Buffer) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let builder = gpu.Gpu.begin_bind_group()?
+    let failure: Option<gpu.Error> = try {
+        gpu.Gpu.bind_buffer(mut builder, 0u32, input, 0u64, 256u64)?
+        gpu.Gpu.bind_buffer(mut builder, 1u32, sum, 0u64, 16u64)?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match failure {
+        .Some(e) => {
+            gpu.Gpu.discard_bind_group(move builder)
+            fail e
+        },
+        .None => {
+            let group = gpu.Gpu.build_bind_group(move builder)?
+            group
+        },
+    }
+}
+
+priv fn conformance_push_group(data: gpu.Buffer, uniform: gpu.Buffer) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let builder = gpu.Gpu.begin_bind_group()?
+    let failure: Option<gpu.Error> = try {
+        gpu.Gpu.bind_buffer(mut builder, 0u32, data, 0u64, 256u64)?
+        gpu.Gpu.bind_buffer_dynamic(mut builder, 1u32, uniform, 0u64, 16u64)?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match failure {
+        .Some(e) => {
+            gpu.Gpu.discard_bind_group(move builder)
+            fail e
+        },
+        .None => {
+            let group = gpu.Gpu.build_bind_group(move builder)?
+            group
+        },
+    }
+}
+
+priv fn conformance_storage_tex_group(tex: gpu.Texture) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let builder = gpu.Gpu.begin_bind_group()?
+    let failure: Option<gpu.Error> = try {
+        gpu.Gpu.bind_storage_texture(mut builder, 0u32, tex, .WriteOnly)?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match failure {
+        .Some(e) => {
+            gpu.Gpu.discard_bind_group(move builder)
+            fail e
+        },
+        .None => {
+            let group = gpu.Gpu.build_bind_group(move builder)?
+            group
+        },
+    }
+}
+
+priv fn conformance_uniform_group(buffer: gpu.Buffer, offset: u64, size: u64) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let builder = gpu.Gpu.begin_bind_group()?
+    let failure: Option<gpu.Error> = try {
+        gpu.Gpu.bind_buffer(mut builder, 0u32, buffer, offset, size)?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match failure {
+        .Some(e) => {
+            gpu.Gpu.discard_bind_group(move builder)
+            fail e
+        },
+        .None => {
+            let group = gpu.Gpu.build_bind_group(move builder)?
+            group
+        },
+    }
+}
+
+priv fn conformance_sample_group(
+    uniform: gpu.Buffer,
+    tex: gpu.Texture,
+    sampler: gpu.Sampler,
+) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let builder = gpu.Gpu.begin_bind_group()?
+    let failure: Option<gpu.Error> = try {
+        gpu.Gpu.bind_buffer(mut builder, 0u32, uniform, 0u64, 32u64)?
+        gpu.Gpu.bind_texture(mut builder, 1u32, tex)?
+        gpu.Gpu.bind_sampler(mut builder, 2u32, sampler)?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match failure {
+        .Some(e) => {
+            gpu.Gpu.discard_bind_group(move builder)
+            fail e
+        },
+        .None => {
+            let group = gpu.Gpu.build_bind_group(move builder)?
+            group
+        },
+    }
+}
+
+priv fn conformance_sample_view_group(
+    uniform: gpu.Buffer,
+    view: gpu.TextureView,
+    sampler: gpu.Sampler,
+) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let builder = gpu.Gpu.begin_bind_group()?
+    let failure: Option<gpu.Error> = try {
+        gpu.Gpu.bind_buffer(mut builder, 0u32, uniform, 0u64, 32u64)?
+        gpu.Gpu.bind_texture_view(mut builder, 1u32, view)?
+        gpu.Gpu.bind_sampler(mut builder, 2u32, sampler)?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match failure {
+        .Some(e) => {
+            gpu.Gpu.discard_bind_group(move builder)
+            fail e
+        },
+        .None => {
+            let group = gpu.Gpu.build_bind_group(move builder)?
+            group
+        },
+    }
+}
+
+priv fn conformance_flat_tex_group(tex: gpu.Texture) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let builder = gpu.Gpu.begin_bind_group()?
+    let failure: Option<gpu.Error> = try {
+        gpu.Gpu.bind_texture(mut builder, 0u32, tex)?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match failure {
+        .Some(e) => {
+            gpu.Gpu.discard_bind_group(move builder)
+            fail e
+        },
+        .None => {
+            let group = gpu.Gpu.build_bind_group(move builder)?
+            group
+        },
+    }
+}
+
+priv fn conformance_flat_sampler_group(sampler: gpu.Sampler) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let builder = gpu.Gpu.begin_bind_group()?
+    let failure: Option<gpu.Error> = try {
+        gpu.Gpu.bind_sampler(mut builder, 0u32, sampler)?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match failure {
+        .Some(e) => {
+            gpu.Gpu.discard_bind_group(move builder)
+            fail e
+        },
+        .None => {
+            let group = gpu.Gpu.build_bind_group(move builder)?
+            group
+        },
+    }
+}
+
+priv fn run_buffer_roundtrip_copy_fill(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let _ = suite
+    let src = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 32u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move src)
+    let fill = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 32u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move fill)
+    let dst = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 32u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        memory: .Readback
+    })?
+    defer gpu.Gpu.destroy_buffer(move dst)
+
+    let payload: [u8; 16] = [
+        0x10u8, 0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8,
+        0x98u8, 0xA9u8, 0xBAu8, 0xCBu8, 0xDCu8, 0xEDu8, 0xFEu8, 0x0Fu8,
+    ]
+    gpu.Gpu.write_buffer(mut src, 0u64, payload)?
+    let direct = conformance_read_bytes(src, 16u64)?
+    for i in 0..16u64 {
+        assert direct[i] == payload[i]
+    }
+
+    let enc = gpu.Gpu.begin_encoder()?
+    {
+        errdefer gpu.Gpu.discard_encoder(move enc)
+        gpu.Gpu.fill_buffer(mut enc, fill, 4u64, 16u64, 0xDEAD_BEEFu32)?
+        gpu.Gpu.copy_buffer(mut enc, src, 0u64, dst, 0u64, 16u64)?
+        gpu.Gpu.copy_buffer(mut enc, fill, 4u64, dst, 16u64, 16u64)?
+    }
+    let cmd = gpu.Gpu.finish(move enc)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+
+    let out = conformance_read_bytes(dst, 32u64)?
+    for i in 0..16u64 {
+        assert out[i] == payload[i]
+    }
+    let word: [u8; 4] = [0xEFu8, 0xBEu8, 0xADu8, 0xDEu8]
+    for w in 0..4u64 {
+        let base = 16u64 + w * 4u64
+        for j in 0..4u64 {
+            assert out[base + j] == word[j]
+        }
+    }
+}
+
+priv fn run_compute_vec_add(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let byte_len: u64 = 256u64
+    let a_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(byte_len)
+    let b_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(byte_len)
+    for i in 0..64u32 {
+        a_bytes.push_u32_le(i + 1u32)
+        b_bytes.push_u32_le(i * 10u32)
+    }
+    let a = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: byte_len
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move a)
+    let b = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: byte_len
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move b)
+    let out = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: byte_len
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move out)
+    gpu.Gpu.write_buffer(mut a, 0u64, a_bytes.view_of())?
+    gpu.Gpu.write_buffer(mut b, 0u64, b_bytes.view_of())?
+
+    let shader_bytes = conformance_vec_add_bytes(suite)
+    let pipe = conformance_compute_pipeline(
+        suite,
+        shader_bytes.view_of(),
+        gpu.ComputePipelineDesc { workgroup_x: 64u32, workgroup_y: 1u32, workgroup_z: 1u32 },
+    )?
+    defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+    let group = conformance_vec_add_group(a, b, out, byte_len)?
+    defer gpu.Gpu.destroy_bind_group(move group)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_compute(move enc)?
+    {
+        errdefer conformance_abort_compute_pass(move pass)
+        gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_compute_bind_group(mut pass, 0u32, group)?
+        gpu.Gpu.dispatch(mut pass, 1u32, 1u32, 1u32)?
+    }
+    let enc2 = gpu.Gpu.end_compute(move pass)?
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+
+    let values = conformance_read_u32s(out, 64u64)?
+    if suite.executes_shaders {
+        for i in 0..64u32 {
+            assert values[i.to_u64()] == (i + 1u32) + (i * 10u32)
+        }
+    }
+}
+
+priv fn run_compute_atomic_reduction(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let input_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0..64u32 {
+        input_bytes.push_u32_le(i + 1u32)
+    }
+    let input = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 256u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move input)
+    let sum = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 16u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move sum)
+    gpu.Gpu.write_buffer(mut input, 0u64, input_bytes.view_of())?
+    let zeros: [u8; 16] = [0u8; 16]
+    gpu.Gpu.write_buffer(mut sum, 0u64, zeros)?
+
+    let shader_bytes = conformance_atomic_bytes(suite)
+    for desc in [
+        gpu.ComputePipelineDesc { workgroup_x: std.u32.MAX },
+        gpu.ComputePipelineDesc { workgroup_x: std.u32.MAX, workgroup_y: 2u32, workgroup_z: std.u32.MAX },
+    ] {
+        let oversized = try {
+            let bad = conformance_compute_pipeline(suite, shader_bytes.view_of(), desc)?
+            gpu.Gpu.destroy_compute_pipeline(move bad)
+            false
+        } catch { e => e is .InvalidDesc }
+        assert oversized
+    }
+    let pipe = conformance_compute_pipeline(
+        suite,
+        shader_bytes.view_of(),
+        gpu.ComputePipelineDesc { workgroup_x: 64u32, workgroup_y: 1u32, workgroup_z: 1u32 },
+    )?
+    defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+    // A submitted command must still refer to the recorded group after slot reuse.
+    let stale = gpu.Gpu.begin_encoder()?
+    let cp = gpu.Gpu.begin_compute(move stale)?
+    {
+        errdefer conformance_abort_compute_pass(move cp)
+        let transient = conformance_atomic_group(input, sum)?
+        defer gpu.Gpu.destroy_bind_group(move transient)
+        gpu.Gpu.set_compute_pipeline(mut cp, pipe)?
+        gpu.Gpu.set_compute_bind_group(mut cp, 0u32, transient)?
+    }
+    let stale_cmd = gpu.Gpu.finish(gpu.Gpu.end_compute(move cp)?)?
+    let replacement = conformance_atomic_group(input, sum) catch { e => {
+        gpu.Gpu.discard_commands(move stale_cmd)
+        fail e
+    } }
+    defer gpu.Gpu.destroy_bind_group(move replacement)
+    assert (try gpu.Gpu.submit(move stale_cmd)) is .Err(.InvalidHandle)
+    let group = conformance_atomic_group(input, sum)?
+    defer gpu.Gpu.destroy_bind_group(move group)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_compute(move enc)?
+    {
+        errdefer conformance_abort_compute_pass(move pass)
+        gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_compute_bind_group(mut pass, 0u32, group)?
+        gpu.Gpu.dispatch(mut pass, 1u32, 1u32, 1u32)?
+    }
+    let enc2 = gpu.Gpu.end_compute(move pass)?
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+
+    let values = conformance_read_u32s(sum, 1u64)?
+    if suite.executes_shaders {
+        assert values[0] == 2080u32
+    }
+}
+
+priv fn run_compute_indirect_dispatch(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let byte_len: u64 = 512u64
+    let a_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(byte_len)
+    let b_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(byte_len)
+    for i in 0..128u32 {
+        a_bytes.push_u32_le(i + 1u32)
+        b_bytes.push_u32_le(i * 10u32)
+    }
+    let a = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: byte_len
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move a)
+    let b = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: byte_len
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move b)
+    let out = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: byte_len
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move out)
+    let indirect = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 16u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_INDIRECT | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move indirect)
+    gpu.Gpu.write_buffer(mut a, 0u64, a_bytes.view_of())?
+    gpu.Gpu.write_buffer(mut b, 0u64, b_bytes.view_of())?
+    let indirect_bytes = conformance_u32_bytes([2u32, 1u32, 1u32])
+    gpu.Gpu.write_buffer(mut indirect, 0u64, indirect_bytes.view_of())?
+
+    let shader_bytes = conformance_vec_add_bytes(suite)
+    let pipe = conformance_compute_pipeline(
+        suite,
+        shader_bytes.view_of(),
+        gpu.ComputePipelineDesc { workgroup_x: 64u32, workgroup_y: 1u32, workgroup_z: 1u32 },
+    )?
+    defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+    let group = conformance_vec_add_group(a, b, out, byte_len)?
+    defer gpu.Gpu.destroy_bind_group(move group)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_compute(move enc)?
+    {
+        errdefer conformance_abort_compute_pass(move pass)
+        gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_compute_bind_group(mut pass, 0u32, group)?
+        gpu.Gpu.dispatch_indirect(mut pass, indirect, 0u64)?
+    }
+    let enc2 = gpu.Gpu.end_compute(move pass)?
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+
+    let values = conformance_read_u32s(out, 128u64)?
+    if suite.executes_shaders {
+        for i in 0..128u32 {
+            assert values[i.to_u64()] == (i + 1u32) + (i * 10u32)
+        }
+    }
+}
+
+priv fn run_compute_push_and_dynamic_uniform(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let data_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0..64u32 {
+        data_bytes.push_u32_le(i)
+    }
+    let data = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 256u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move data)
+    let uniform = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 512u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move uniform)
+    gpu.Gpu.write_buffer(mut data, 0u64, data_bytes.view_of())?
+    let low_bias = conformance_u32_bytes([7u32])
+    let high_bias = conformance_u32_bytes([100u32])
+    gpu.Gpu.write_buffer(mut uniform, 0u64, low_bias.view_of())?
+    gpu.Gpu.write_buffer(mut uniform, 256u64, high_bias.view_of())?
+
+    let shader_bytes = conformance_push_bytes(suite)
+    let pipe = conformance_compute_pipeline(
+        suite,
+        shader_bytes.view_of(),
+        gpu.ComputePipelineDesc {
+            workgroup_x: 64u32
+            workgroup_y: 1u32
+            workgroup_z: 1u32
+            push_constant_bytes: 4u32
+        },
+    )?
+    defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+    let group = conformance_push_group(data, uniform)?
+    defer gpu.Gpu.destroy_bind_group(move group)
+
+    let offsets: [u32; 1] = [256u32]
+    let push_data: [u8; 4] = [3u8, 0u8, 0u8, 0u8]
+    let enc = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_compute(move enc)?
+    {
+        errdefer conformance_abort_compute_pass(move pass)
+        gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_compute_bind_group_dynamic(mut pass, 0u32, group, offsets)?
+        gpu.Gpu.set_compute_push_constants(mut pass, 0u32, push_data)?
+        gpu.Gpu.dispatch(mut pass, 1u32, 1u32, 1u32)?
+    }
+    let enc2 = gpu.Gpu.end_compute(move pass)?
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+
+    let values = conformance_read_u32s(data, 64u64)?
+    if suite.executes_shaders {
+        for i in 0..64u32 {
+            assert values[i.to_u64()] == i * 3u32 + 100u32
+        }
+    }
+}
+
+priv fn run_compute_storage_texture(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let .Some(layout) = gpu.RowLayout.new(4u32, 4u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        assert false
+        return
+    }
+    let total = layout.total_bytes()
+    let tex = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 4u32
+        height: 4u32
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_STORAGE | gpu.TEX_COPY_SRC)
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_texture(move tex)
+    let readback = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: total
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        memory: .Readback
+    })?
+    defer gpu.Gpu.destroy_buffer(move readback)
+
+    let shader_bytes = conformance_storage_tex_bytes(suite)
+    let pipe = conformance_compute_pipeline(
+        suite,
+        shader_bytes.view_of(),
+        gpu.ComputePipelineDesc { workgroup_x: 4u32, workgroup_y: 4u32, workgroup_z: 1u32 },
+    )?
+    defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+    let group = conformance_storage_tex_group(tex)?
+    defer gpu.Gpu.destroy_bind_group(move group)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_compute(move enc)?
+    {
+        errdefer conformance_abort_compute_pass(move pass)
+        gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_compute_bind_group(mut pass, 0u32, group)?
+        gpu.Gpu.dispatch(mut pass, 1u32, 1u32, 1u32)?
+    }
+    let enc2 = gpu.Gpu.end_compute(move pass)?
+    {
+        errdefer gpu.Gpu.discard_encoder(move enc2)
+        gpu.Gpu.barrier(mut enc2, .All)?
+        gpu.Gpu.copy_tex_to_buf(mut enc2, tex, readback, 0u64, layout)?
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+
+    let bytes = conformance_read_bytes(readback, total)?
+    if suite.executes_shaders {
+        assert conformance_pixel_is(bytes.view_of(), 0u64, 0u8, 255u8, 0u8, 255u8)
+        let last = 3u64 * layout.aligned_bpr() + 3u64 * 4u64
+        assert conformance_pixel_is(bytes.view_of(), last, 0u8, 255u8, 0u8, 255u8)
+    }
+}
+
+priv fn run_vertex_spans(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let vs = gpu.Gpu.compile_shader(suite.format, conformance_quad_vs_bytes(suite))?
+    defer gpu.Gpu.destroy_shader(move vs)
+    let fs = gpu.Gpu.compile_shader(suite.format, conformance_quad_fs_bytes(suite))?
+    defer gpu.Gpu.destroy_shader(move fs)
+    let color = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32, height: 8u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+    })?
+    defer gpu.Gpu.destroy_texture(move color)
+    let vb = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_INDEX),
+    })?
+    defer gpu.Gpu.destroy_buffer(move vb)
+    let targets = [gpu.ColorTargetState { format: .Rgba8Unorm }]
+    let layouts = [
+        gpu.VertexBufferLayout { stride: 16u32, step_mode: .Instance },
+        gpu.VertexBufferLayout { stride: 4u32, step_mode: .Vertex },
+    ]
+    let attrs: [gpu.VertexAttribute] = []
+    if suite.executes_shaders {
+        let excess = [gpu.VertexBufferLayout { stride: 4u32 }; 7]
+        let bad_slots = try {
+            let bad = gpu.Gpu.create_graphics_pipeline(
+                vs, suite.vs_entry, fs, suite.fs_entry, targets, excess, attrs, gpu.GraphicsPipelineDesc {},
+            )?
+            gpu.Gpu.destroy_render_pipeline(move bad)
+            false
+        } catch { e => e is .InvalidDesc }
+        assert bad_slots
+        let layout = [gpu.VertexBufferLayout { stride: 4u32, attr_count: 1u32 }]
+        let location = if suite.backend is .Metal { 31u32 } else { 256u32 }
+        let attr = [gpu.VertexAttribute { location, offset: 0u32, format: .Float32 }]
+        let bad_location = try {
+            let bad = gpu.Gpu.create_graphics_pipeline(
+                vs, suite.vs_entry, fs, suite.fs_entry, targets, layout, attr, gpu.GraphicsPipelineDesc {},
+            )?
+            gpu.Gpu.destroy_render_pipeline(move bad)
+            false
+        } catch { e => e is .InvalidDesc }
+        assert bad_location
+    }
+    let pipe = gpu.Gpu.create_graphics_pipeline(
+        vs, suite.vs_entry, fs, suite.fs_entry, targets, layouts, attrs, gpu.GraphicsPipelineDesc {},
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+    let enc = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_render(move enc, color, .Clear, .Store, gpu.ClearColor {})?
+    defer conformance_abort_render_pass(move pass)
+    gpu.Gpu.set_render_pipeline(mut pass, pipe)?
+    gpu.Gpu.set_vertex_buffer(mut pass, 0u32, vb, 0u64, 16u64)?
+    gpu.Gpu.set_index_buffer(mut pass, vb, .U32, 48u64, 12u64)?
+    assert (try gpu.Gpu.draw(mut pass, 1u32, 1u32, 0u32, 0u32)) is .Err(.InvalidUsage)
+    assert (try gpu.Gpu.draw_indexed(mut pass, 3u32, 1u32, 0u32, 0i32, 0u32)) is .Err(.InvalidUsage)
+    gpu.Gpu.set_vertex_buffer(mut pass, 1u32, vb, 16u64, 12u64)?
+    gpu.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)?
+    assert (try gpu.Gpu.draw(mut pass, 3u32, 1u32, 1u32, 0u32)) is .Err(.OutOfBounds)
+    assert (try gpu.Gpu.draw(mut pass, 1u32, 1u32, 0u32, 1u32)) is .Err(.OutOfBounds)
+    assert (try gpu.Gpu.draw_indexed(mut pass, 3u32, 1u32, 0u32, 0i32, 1u32)) is .Err(.OutOfBounds)
+}
+
+priv fn run_render_offscreen_and_depth(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let .Some(layout) = gpu.RowLayout.new(8u32, 8u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        assert false
+        return
+    }
+    let .Some(scissor) = gpu.DeviceBox.new(0u32, 0u32, 8u32, 8u32) else {
+        assert false
+        return
+    }
+    let total = layout.total_bytes()
+    let color = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32
+        height: 8u32
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_texture(move color)
+    let depth = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32
+        height: 8u32
+        format: .Depth32Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT)
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_texture(move depth)
+    let uniform = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 768u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move uniform)
+    let readback = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: total
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        memory: .Readback
+    })?
+    defer gpu.Gpu.destroy_buffer(move readback)
+
+    let red_uniform = conformance_quad_uniform(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32)
+    let green_uniform = conformance_quad_uniform(0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.8f32)
+    let blue_uniform = conformance_quad_uniform(0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.2f32)
+    gpu.Gpu.write_buffer(mut uniform, 0u64, red_uniform.view_of())?
+    gpu.Gpu.write_buffer(mut uniform, 256u64, green_uniform.view_of())?
+    gpu.Gpu.write_buffer(mut uniform, 512u64, blue_uniform.view_of())?
+    let red_group = conformance_uniform_group(uniform, 0u64, 32u64)?
+    defer gpu.Gpu.destroy_bind_group(move red_group)
+    let green_group = conformance_uniform_group(uniform, 256u64, 32u64)?
+    defer gpu.Gpu.destroy_bind_group(move green_group)
+    let blue_group = conformance_uniform_group(uniform, 512u64, 32u64)?
+    defer gpu.Gpu.destroy_bind_group(move blue_group)
+
+    let vs_bytes = conformance_quad_vs_bytes(suite)
+    let fs_bytes = conformance_quad_fs_bytes(suite)
+    let targets: [gpu.ColorTargetState] = [gpu.ColorTargetState { format: .Rgba8Unorm }]
+    let pipe = conformance_graphics_pipeline(
+        suite,
+        vs_bytes.view_of(),
+        fs_bytes.view_of(),
+        targets,
+        gpu.GraphicsPipelineDesc {
+            depth_stencil: .Some(gpu.DepthStencilState {
+                format: .Depth32Float
+                depth_write: true
+                depth_compare: .Less
+            })
+        },
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+
+    let e1 = gpu.Gpu.begin_encoder()?
+    let b1 = gpu.Gpu.begin_render_builder(move e1)?
+    {
+        errdefer conformance_abort_render_builder(move b1)
+        gpu.Gpu.add_color_attachment(mut b1, color, .Clear, .Store, gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 })?
+        gpu.Gpu.set_depth_attachment(mut b1, depth, gpu.DepthAttachmentDesc {
+            depth_load: .Clear
+            depth_store: .Store
+            clear_depth: 1.0f32
+        })?
+    }
+    let rp1 = gpu.Gpu.start_render(move b1)?
+    {
+        errdefer conformance_abort_render_pass(move rp1)
+        gpu.Gpu.set_render_pipeline(mut rp1, pipe)?
+        gpu.Gpu.set_viewport(mut rp1, gpu.Viewport { x: 0.0f32, y: 0.0f32, width: 8.0f32, height: 8.0f32 })?
+        gpu.Gpu.set_scissor(mut rp1, scissor)?
+        gpu.Gpu.set_render_bind_group(mut rp1, 0u32, red_group)?
+        gpu.Gpu.draw(mut rp1, 3u32, 1u32, 0u32, 0u32)?
+        gpu.Gpu.set_render_bind_group(mut rp1, 0u32, green_group)?
+        gpu.Gpu.draw(mut rp1, 3u32, 1u32, 0u32, 0u32)?
+        gpu.Gpu.set_render_bind_group(mut rp1, 0u32, blue_group)?
+        gpu.Gpu.draw(mut rp1, 3u32, 1u32, 0u32, 0u32)?
+    }
+    let e1b = gpu.Gpu.end_render(move rp1)?
+    {
+        errdefer gpu.Gpu.discard_encoder(move e1b)
+        gpu.Gpu.barrier(mut e1b, .All)?
+        gpu.Gpu.copy_tex_to_buf(mut e1b, color, readback, 0u64, layout)?
+    }
+    let cmd1 = gpu.Gpu.finish(move e1b)?
+    let fence1 = gpu.Gpu.submit(move cmd1)?
+    gpu.Gpu.wait_fence(fence1)?
+    let blue_image = conformance_read_bytes(readback, total)?
+    if suite.executes_shaders {
+        let last = 7u64 * layout.aligned_bpr() + 7u64 * 4u64
+        assert conformance_pixel_is(blue_image.view_of(), 0u64, 0u8, 0u8, 255u8, 255u8)
+        assert conformance_pixel_is(blue_image.view_of(), last, 0u8, 0u8, 255u8, 255u8)
+    }
+
+    let e2 = gpu.Gpu.begin_encoder()?
+    let b2 = gpu.Gpu.begin_render_builder(move e2)?
+    {
+        errdefer conformance_abort_render_builder(move b2)
+        gpu.Gpu.add_color_attachment(mut b2, color, .Clear, .Store, gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 })?
+        gpu.Gpu.set_depth_attachment(mut b2, depth, gpu.DepthAttachmentDesc {
+            depth_load: .Clear
+            depth_store: .Store
+            clear_depth: 1.0f32
+        })?
+    }
+    let rp2 = gpu.Gpu.start_render(move b2)?
+    {
+        errdefer conformance_abort_render_pass(move rp2)
+        gpu.Gpu.set_render_pipeline(mut rp2, pipe)?
+        gpu.Gpu.set_viewport(mut rp2, gpu.Viewport { x: 0.0f32, y: 0.0f32, width: 8.0f32, height: 8.0f32 })?
+        gpu.Gpu.set_scissor(mut rp2, scissor)?
+        gpu.Gpu.set_render_bind_group(mut rp2, 0u32, red_group)?
+        gpu.Gpu.draw(mut rp2, 3u32, 1u32, 0u32, 0u32)?
+        gpu.Gpu.set_render_bind_group(mut rp2, 0u32, green_group)?
+        gpu.Gpu.draw(mut rp2, 3u32, 1u32, 0u32, 0u32)?
+    }
+    let e2b = gpu.Gpu.end_render(move rp2)?
+    {
+        errdefer gpu.Gpu.discard_encoder(move e2b)
+        gpu.Gpu.barrier(mut e2b, .All)?
+        gpu.Gpu.copy_tex_to_buf(mut e2b, color, readback, 0u64, layout)?
+    }
+    let cmd2 = gpu.Gpu.finish(move e2b)?
+    let fence2 = gpu.Gpu.submit(move cmd2)?
+    gpu.Gpu.wait_fence(fence2)?
+    let red_image = conformance_read_bytes(readback, total)?
+    if suite.executes_shaders {
+        let last = 7u64 * layout.aligned_bpr() + 7u64 * 4u64
+        assert conformance_pixel_is(red_image.view_of(), 0u64, 255u8, 0u8, 0u8, 255u8)
+        assert conformance_pixel_is(red_image.view_of(), last, 255u8, 0u8, 0u8, 255u8)
+    }
+}
+
+priv fn run_render_mrt(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let .Some(layout) = gpu.RowLayout.new(8u32, 8u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        assert false
+        return
+    }
+    let .Some(scissor) = gpu.DeviceBox.new(0u32, 0u32, 8u32, 8u32) else {
+        assert false
+        return
+    }
+    let total = layout.total_bytes()
+    let target0 = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32
+        height: 8u32
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_texture(move target0)
+    let target1 = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32
+        height: 8u32
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_texture(move target1)
+    let uniform = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 32u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move uniform)
+    let readback = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: total * 2u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        memory: .Readback
+    })?
+    defer gpu.Gpu.destroy_buffer(move readback)
+    let uniform_bytes = conformance_quad_uniform(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32)
+    gpu.Gpu.write_buffer(mut uniform, 0u64, uniform_bytes.view_of())?
+    let group = conformance_uniform_group(uniform, 0u64, 32u64)?
+    defer gpu.Gpu.destroy_bind_group(move group)
+
+    let vs_bytes = conformance_mrt_vs_bytes(suite)
+    let fs_bytes = conformance_mrt_fs_bytes(suite)
+    let targets: [gpu.ColorTargetState] = [
+        gpu.ColorTargetState { format: .Rgba8Unorm },
+        gpu.ColorTargetState { format: .Rgba8Unorm },
+    ]
+    let pipe = conformance_graphics_pipeline(
+        suite,
+        vs_bytes.view_of(),
+        fs_bytes.view_of(),
+        targets,
+        gpu.GraphicsPipelineDesc {},
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let builder = gpu.Gpu.begin_render_builder(move enc)?
+    {
+        errdefer conformance_abort_render_builder(move builder)
+        gpu.Gpu.add_color_attachment(mut builder, target0, .Clear, .Store, gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 })?
+        gpu.Gpu.add_color_attachment(mut builder, target1, .Clear, .Store, gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 })?
+    }
+    let pass = gpu.Gpu.start_render(move builder)?
+    {
+        errdefer conformance_abort_render_pass(move pass)
+        gpu.Gpu.set_render_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_viewport(mut pass, gpu.Viewport { x: 0.0f32, y: 0.0f32, width: 8.0f32, height: 8.0f32 })?
+        gpu.Gpu.set_scissor(mut pass, scissor)?
+        gpu.Gpu.set_render_bind_group(mut pass, 0u32, group)?
+        gpu.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)?
+    }
+    let enc2 = gpu.Gpu.end_render(move pass)?
+    {
+        errdefer gpu.Gpu.discard_encoder(move enc2)
+        gpu.Gpu.barrier(mut enc2, .All)?
+        gpu.Gpu.copy_tex_to_buf(mut enc2, target0, readback, 0u64, layout)?
+        gpu.Gpu.copy_tex_to_buf(mut enc2, target1, readback, total, layout)?
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+
+    let image = conformance_read_bytes(readback, total * 2u64)?
+    if suite.executes_shaders {
+        let last = 7u64 * layout.aligned_bpr() + 7u64 * 4u64
+        assert conformance_pixel_is(image.view_of(), 0u64, 255u8, 0u8, 0u8, 255u8)
+        assert conformance_pixel_is(image.view_of(), total + last, 0u8, 0u8, 255u8, 255u8)
+        assert conformance_pixel_is(image.view_of(), total, 0u8, 0u8, 255u8, 255u8)
+    }
+}
+
+priv fn run_render_sampled_texture(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let .Some(layout4) = gpu.RowLayout.new(4u32, 4u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        assert false
+        return
+    }
+    let .Some(layout8) = gpu.RowLayout.new(8u32, 8u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        assert false
+        return
+    }
+    let .Some(scissor) = gpu.DeviceBox.new(0u32, 0u32, 8u32, 8u32) else {
+        assert false
+        return
+    }
+    let src_total = layout4.total_bytes()
+    let dst_total = layout8.total_bytes()
+    let source = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 4u32
+        height: 4u32
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_COPY_DST)
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_texture(move source)
+    let target = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32
+        height: 8u32
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_texture(move target)
+    let upload = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: src_total
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move upload)
+    let readback = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: dst_total
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        memory: .Readback
+    })?
+    defer gpu.Gpu.destroy_buffer(move readback)
+    let uniform = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 32u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move uniform)
+
+    let src_bytes: Vec<u8> = Vec.filled(src_total, 0u8)
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let off = y.to_u64() * layout4.aligned_bpr() + x.to_u64() * 4u64
+            src_bytes[off] = 200u8
+            src_bytes[off + 1u64] = 100u8
+            src_bytes[off + 2u64] = 50u8
+            src_bytes[off + 3u64] = 255u8
+        }
+    }
+    gpu.Gpu.write_buffer(mut upload, 0u64, src_bytes.view_of())?
+
+    let upload_enc = gpu.Gpu.begin_encoder()?
+    {
+        errdefer gpu.Gpu.discard_encoder(move upload_enc)
+        gpu.Gpu.copy_buf_to_tex(mut upload_enc, upload, 0u64, layout4, source)?
+        gpu.Gpu.barrier(mut upload_enc, .All)?
+    }
+    let upload_cmd = gpu.Gpu.finish(move upload_enc)?
+    let upload_fence = gpu.Gpu.submit(move upload_cmd)?
+    gpu.Gpu.wait_fence(upload_fence)?
+
+    let sampler = gpu.Gpu.create_sampler(gpu.SamplerDesc {
+        mag_filter: .Nearest
+        min_filter: .Nearest
+        mipmap_filter: .Nearest
+        address_u: .ClampToEdge
+        address_v: .ClampToEdge
+        address_w: .ClampToEdge
+    })?
+    defer gpu.Gpu.destroy_sampler(move sampler)
+    let uniform_bytes = conformance_quad_uniform(1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.5f32)
+    gpu.Gpu.write_buffer(mut uniform, 0u64, uniform_bytes.view_of())?
+    let group = conformance_sample_group(uniform, source, sampler)?
+    defer gpu.Gpu.destroy_bind_group(move group)
+
+    let vs_bytes = conformance_sample_vs_bytes(suite)
+    let fs_bytes = conformance_sample_fs_bytes(suite)
+    let targets: [gpu.ColorTargetState] = [gpu.ColorTargetState { format: .Rgba8Unorm }]
+    let pipe = conformance_graphics_pipeline(
+        suite,
+        vs_bytes.view_of(),
+        fs_bytes.view_of(),
+        targets,
+        gpu.GraphicsPipelineDesc {},
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_render(move enc, target, .Clear, .Store, gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 })?
+    {
+        errdefer conformance_abort_render_pass(move pass)
+        gpu.Gpu.set_render_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_viewport(mut pass, gpu.Viewport { x: 0.0f32, y: 0.0f32, width: 8.0f32, height: 8.0f32 })?
+        gpu.Gpu.set_scissor(mut pass, scissor)?
+        gpu.Gpu.set_render_bind_group(mut pass, 0u32, group)?
+        gpu.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)?
+    }
+    let enc2 = gpu.Gpu.end_render(move pass)?
+    {
+        errdefer gpu.Gpu.discard_encoder(move enc2)
+        gpu.Gpu.barrier(mut enc2, .All)?
+        gpu.Gpu.copy_tex_to_buf(mut enc2, target, readback, 0u64, layout8)?
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+
+    let image = conformance_read_bytes(readback, dst_total)?
+    if suite.executes_shaders {
+        let last = 7u64 * layout8.aligned_bpr() + 7u64 * 4u64
+        for off in [0u64, last] {
+            assert conformance_near_u8(image[off], 200u8)
+            assert conformance_near_u8(image[off + 1u64], 100u8)
+            assert conformance_near_u8(image[off + 2u64], 50u8)
+            assert conformance_near_u8(image[off + 3u64], 255u8)
+        }
+    }
+}
+
+priv fn run_fence_lifecycle_and_timestamps(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let _ = suite
+    let src = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 32u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move src)
+    let dst = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 32u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        memory: .Readback
+    })?
+    defer gpu.Gpu.destroy_buffer(move dst)
+    let payload: [u8; 16] = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ]
+    gpu.Gpu.write_buffer(mut src, 0u64, payload)?
+
+    let e1 = gpu.Gpu.begin_encoder()?
+    {
+        errdefer gpu.Gpu.discard_encoder(move e1)
+        gpu.Gpu.copy_buffer(mut e1, src, 0u64, dst, 0u64, 16u64)?
+    }
+    let c1 = gpu.Gpu.finish(move e1)?
+    let f1 = gpu.Gpu.submit(move c1)?
+    let _ = gpu.Gpu.poll_fence(f1)
+    gpu.Gpu.wait_fence(f1)?
+    assert gpu.Gpu.poll_fence(f1)
+    let out1 = conformance_read_bytes(dst, 16u64)?
+    for i in 0..16u64 {
+        assert out1[i] == payload[i]
+    }
+
+    let e2 = gpu.Gpu.begin_encoder()?
+    {
+        errdefer gpu.Gpu.discard_encoder(move e2)
+        gpu.Gpu.copy_buffer(mut e2, src, 0u64, dst, 16u64, 16u64)?
+    }
+    let c2 = gpu.Gpu.finish(move e2)?
+    let f2 = gpu.Gpu.submit(move c2)?
+    // The copy must see the old source even when we overwrite it before waiting.
+    gpu.Gpu.write_buffer(mut src, 0u64, [0u8; 16])?
+    let _ = gpu.Gpu.poll_fence(f2)
+    gpu.Gpu.wait_fence(f2)?
+    assert gpu.Gpu.poll_fence(f2)
+    let out2 = conformance_read_bytes(dst, 32u64)?
+    for i in 0..16u64 {
+        assert out2[i] == payload[i]
+        assert out2[16u64 + i] == payload[i]
+    }
+    let time1 = gpu.Gpu.fence_gpu_time_ns(f1)
+    let time2 = gpu.Gpu.fence_gpu_time_ns(f2)
+    if gpu.Gpu.capabilities().supports_timestamps {
+        assert time1.is_some()
+        assert time2.is_some()
+    }
+
+    let caps = gpu.Gpu.capabilities()
+    if caps.supports_timestamps {
+        let queries = gpu.Gpu.create_query_set(.Timestamp, 2u32)?
+        defer gpu.Gpu.destroy_query_set(move queries)
+        let ts_buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+            size: 16u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_QUERY_RESOLVE | gpu.BUF_COPY_SRC)
+            memory: .Readback
+        })?
+        defer gpu.Gpu.destroy_buffer(move ts_buf)
+        let discarded = gpu.Gpu.begin_encoder()?
+        {
+            defer gpu.Gpu.discard_encoder(move discarded)
+            gpu.Gpu.write_timestamp(mut discarded, queries, 1u32)?
+        }
+        let e3 = gpu.Gpu.begin_encoder()?
+        {
+            errdefer gpu.Gpu.discard_encoder(move e3)
+            gpu.Gpu.write_timestamp(mut e3, queries, 0u32)?
+            assert (try gpu.Gpu.resolve_query_set(mut e3, queries, 0u32, 2u32, ts_buf, 0u64)) is .Err(.InvalidUsage)
+            gpu.Gpu.write_timestamp(mut e3, queries, 1u32)?
+            gpu.Gpu.resolve_query_set(mut e3, queries, 0u32, 2u32, ts_buf, 0u64)?
+        }
+        let c3 = gpu.Gpu.finish(move e3)?
+        let f3 = gpu.Gpu.submit(move c3)?
+        gpu.Gpu.wait_fence(f3)?
+        let e4 = gpu.Gpu.begin_encoder()?
+        {
+            errdefer gpu.Gpu.discard_encoder(move e4)
+            gpu.Gpu.resolve_query_set(mut e4, queries, 0u32, 2u32, ts_buf, 0u64)?
+        }
+        let c4 = gpu.Gpu.finish(move e4)?
+        let f4 = gpu.Gpu.submit(move c4)?
+        gpu.Gpu.wait_fence(f4)?
+        let ts = conformance_read_bytes(ts_buf, 16u64)?
+        let t0 = std.bytes.load_u64_le(ts.view_of(), 0u64)
+        let t1 = std.bytes.load_u64_le(ts.view_of(), 8u64)
+        assert t1 >= t0
+        let _ = gpu.Gpu.fence_gpu_time_ns(f3)
+        let _ = gpu.Gpu.fence_gpu_time_ns(f4)
+    }
+
+    if caps.backend is .Metal | .Vulkan {
+        // Force history compaction and check completion and timing by fence identity.
+        let recent = gpu.Gpu.submit(gpu.Gpu.finish(gpu.Gpu.begin_encoder()?)?)?
+        gpu.Gpu.wait_fence(recent)?
+        let first_time = gpu.Gpu.fence_gpu_time_ns(recent)
+        for _ in 0u64..FENCE_HISTORY + 3u64 {
+            let f = gpu.Gpu.submit(gpu.Gpu.finish(gpu.Gpu.begin_encoder()?)?)?
+            gpu.Gpu.wait_fence(f)?
+            assert gpu.Gpu.poll_fence(f)
+            let duration = gpu.Gpu.fence_gpu_time_ns(f)
+            gpu.Gpu.wait_fence(f)?
+            assert gpu.Gpu.fence_gpu_time_ns(f) == duration
+        }
+        assert gpu.Gpu.poll_fence(recent)
+        gpu.Gpu.wait_fence(recent)?
+        if first_time is .Some(_) { assert gpu.Gpu.fence_gpu_time_ns(recent) is .None }
+    }
+
+    let in_flight_dst = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 16u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        memory: .Readback
+    })?
+    defer gpu.Gpu.destroy_buffer(move in_flight_dst)
+    let staging = {
+        let tmp = gpu.Gpu.create_buffer(gpu.BufferDesc {
+            size: 16u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+            memory: .HostVisible
+        })?
+        errdefer gpu.Gpu.destroy_buffer(move tmp)
+        gpu.Gpu.write_buffer(mut tmp, 0u64, payload)?
+        move tmp
+    }
+    let setup: Result<gpu.Fence, gpu.Error> = try {
+        let enc = gpu.Gpu.begin_encoder()?
+        {
+            errdefer gpu.Gpu.discard_encoder(move enc)
+            gpu.Gpu.copy_buffer(mut enc, staging, 0u64, in_flight_dst, 0u64, 16u64)?
+        }
+        let cmd = gpu.Gpu.finish(move enc)?
+        Result.Ok(gpu.Gpu.submit(move cmd)?)
+    } catch { e => Result.Err(e) }
+    match setup {
+        .Ok(fence) => {
+            gpu.Gpu.destroy_buffer(move staging)
+            gpu.Gpu.wait_fence(fence)?
+            let out = conformance_read_bytes(in_flight_dst, 16u64)?
+            for i in 0..16u64 {
+                assert out[i] == payload[i]
+            }
+        },
+        .Err(e) => {
+            gpu.Gpu.destroy_buffer(move staging)
+            fail e
+        },
+    }
+}
+
+priv fn run_texture_copy_and_capabilities(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let caps = gpu.Gpu.capabilities()
+    assert caps.backend == suite.backend
+    assert caps.max_workgroup_storage_bytes >= 16384u32 && caps.subgroup_size > 0u32
+    if suite.backend is .Metal { assert caps.subgroup_size == 32u32 }
+    let rgba = gpu.Gpu.format_features(.Rgba8Unorm)
+    assert rgba.sampled && rgba.filterable && rgba.renderable && rgba.blendable && rgba.storage && rgba.msaa4
+    let integer = gpu.Gpu.format_features(.R32Uint)
+    assert integer.sampled && !integer.filterable && !integer.blendable && integer.storage
+    let depth = gpu.Gpu.format_features(.Depth32Float)
+    assert depth.renderable && !depth.blendable
+    // Some Vulkan drivers expose storage for depth. Portable descriptors exclude it.
+    let invalid = gpu.TextureDesc {
+        width: 1u32, height: 1u32, format: .Depth32Float, usage: gpu.TextureUsage.from_bits(gpu.TEX_STORAGE),
+    }
+    assert (try invalid.validate()) is .Err(.InvalidUsage)
+    let .Some(layout) = gpu.RowLayout.new(4u32, 4u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        assert false
+        return
+    }
+    let total = layout.total_bytes()
+    let src = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 4u32
+        height: 4u32
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST)
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_texture(move src)
+    let dst = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 4u32
+        height: 4u32
+        format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST)
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_texture(move dst)
+    let upload = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: total
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move upload)
+    let readback = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: total
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        memory: .Readback
+    })?
+    defer gpu.Gpu.destroy_buffer(move readback)
+
+    let pixels: Vec<u8> = Vec.filled(total, 0u8)
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let off = y.to_u64() * layout.aligned_bpr() + x.to_u64() * 4u64
+            let n = y * 4u32 + x
+            pixels[off] = (n * 13u32).to_u8()
+            pixels[off + 1u64] = (n * 17u32 + 7u32).to_u8()
+            pixels[off + 2u64] = (n * 23u32 + 11u32).to_u8()
+            pixels[off + 3u64] = (200u32 + n * 3u32).to_u8()
+        }
+    }
+    gpu.Gpu.write_buffer(mut upload, 0u64, pixels.view_of())?
+
+    let enc = gpu.Gpu.begin_encoder()?
+    {
+        errdefer gpu.Gpu.discard_encoder(move enc)
+        gpu.Gpu.copy_buf_to_tex(mut enc, upload, 0u64, layout, src)?
+        gpu.Gpu.barrier(mut enc, .All)?
+        gpu.Gpu.copy_texture(mut enc, src, dst)?
+        gpu.Gpu.barrier(mut enc, .All)?
+        gpu.Gpu.copy_tex_to_buf(mut enc, dst, readback, 0u64, layout)?
+    }
+    let cmd = gpu.Gpu.finish(move enc)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+
+    let out = conformance_read_bytes(readback, total)?
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let off = y.to_u64() * layout.aligned_bpr() + x.to_u64() * 4u64
+            for j in 0..4u64 {
+                assert out[off + j] == pixels[off + j]
+            }
+        }
+    }
+}
+
+priv fn run_subresource_region_copies(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let .Some(lay8) = gpu.RowLayout.tight(8u32, 8u32, 4u32) else { assert false; return }
+    let .Some(lay4) = gpu.RowLayout.tight(4u32, 4u32, 4u32) else { assert false; return }
+    let .Some(lay2) = gpu.RowLayout.tight(2u32, 2u32, 4u32) else { assert false; return }
+    let .Some(lay1) = gpu.RowLayout.tight(1u32, 1u32, 4u32) else { assert false; return }
+
+    let upload_bytes: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let mip_offsets: [u64; 4] = [0u64, 256u64, 320u64, 336u64]
+    for m in 0..4u32 {
+        let mw = 8u32 >> m
+        let mh = 8u32 >> m
+        let base = mip_offsets[m.to_u64()]
+        for y in 0..mh {
+            for x in 0..mw {
+                let off = base + (y.to_u64() * mw.to_u64() + x.to_u64()) * 4u64
+                upload_bytes[off] = (m * 50u32 + y * 8u32 + x).to_u8()
+                upload_bytes[off + 1u64] = (x * 17u32 + y * 7u32 + m * 3u32).to_u8()
+                upload_bytes[off + 2u64] = (m * 31u32 + x * 5u32 + y * 11u32).to_u8()
+                upload_bytes[off + 3u64] = 255u8
+            }
+        }
+    }
+    let sub_off: u64 = 384u64
+    for y in 0..2u32 {
+        for x in 0..2u32 {
+            let off = sub_off + (y.to_u64() * 2u64 + x.to_u64()) * 4u64
+            upload_bytes[off] = (0xF0u32 + y * 4u32 + x).to_u8()
+            upload_bytes[off + 1u64] = (0x40u32 + x * 8u32 + y).to_u8()
+            upload_bytes[off + 2u64] = (0x80u32 + y * 9u32 + x).to_u8()
+            upload_bytes[off + 3u64] = 0xEEu8
+        }
+    }
+    let arr_off: u64 = 448u64
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let off = arr_off + (y.to_u64() * 4u64 + x.to_u64()) * 4u64
+            upload_bytes[off] = (0x21u32 + x * 9u32 + y * 3u32).to_u8()
+            upload_bytes[off + 1u64] = (0x63u32 + y * 5u32 + x * 2u32).to_u8()
+            upload_bytes[off + 2u64] = (0xA5u32 + x * 4u32 + y * 7u32).to_u8()
+            upload_bytes[off + 3u64] = 0xCCu8
+        }
+    }
+    let vol_off: u64 = 512u64
+    for z in 0..4u32 {
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let off = vol_off + ((z.to_u64() * 16u64) + (y.to_u64() * 4u64) + x.to_u64()) * 4u64
+                upload_bytes[off] = (0x10u32 + z * 40u32 + y * 4u32 + x).to_u8()
+                upload_bytes[off + 1u64] = (0x80u32 + z * 11u32 + y * 6u32 + x).to_u8()
+                upload_bytes[off + 2u64] = (0x30u32 + z * 7u32 + y * 9u32 + x).to_u8()
+                upload_bytes[off + 3u64] = (0xF0u32 + z).to_u8()
+            }
+        }
+    }
+
+    let upload = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 1024u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move upload)
+    let readback = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 1024u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        memory: .Readback
+    })?
+    defer gpu.Gpu.destroy_buffer(move readback)
+    gpu.Gpu.write_buffer(mut upload, 0u64, upload_bytes.view_of())?
+
+    let tex2d = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32, height: 8u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST),
+        mip_levels: 4u32,
+    })?
+    defer gpu.Gpu.destroy_texture(move tex2d)
+    let tex_arr = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 4u32, height: 4u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST),
+        dimension: .D2Array, depth_or_layers: 3u32,
+    })?
+    defer gpu.Gpu.destroy_texture(move tex_arr)
+    let tex3d = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 4u32, height: 4u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST),
+        dimension: .D3, depth_or_layers: 4u32,
+    })?
+    defer gpu.Gpu.destroy_texture(move tex3d)
+    let tex3d_short = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 4u32, height: 4u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST),
+        dimension: .D3, depth_or_layers: 3u32,
+    })?
+    defer gpu.Gpu.destroy_texture(move tex3d_short)
+
+    if suite.backend is .Vulkan {
+        let rejected = try {
+            let v = gpu.Gpu.create_texture_view(tex2d, gpu.TextureViewDesc {})?
+            gpu.Gpu.destroy_texture_view(move v)
+            false
+        } catch { e => e is .InvalidUsage }
+        assert rejected
+    }
+    let wide = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 4u32, height: 4u32, format: .Rgba16Float, usage: tex2d.desc().usage,
+    })?
+    defer gpu.Gpu.destroy_texture(move wide)
+    let .Some(wide_layout) = gpu.RowLayout.tight(4u32, 4u32, 8u32) else { assert false; return }
+    let enc = gpu.Gpu.begin_encoder()?
+    {
+        errdefer gpu.Gpu.discard_encoder(move enc)
+        assert (try gpu.Gpu.copy_buf_to_tex_region(
+            mut enc, upload, 4u64, wide_layout, wide, gpu.TextureRegion {},
+        )) is .Err(.Unaligned)
+        assert (try gpu.Gpu.copy_tex_to_buf_region(
+            mut enc, wide, gpu.TextureRegion {}, readback, 4u64, wide_layout,
+        )) is .Err(.Unaligned)
+        assert (try gpu.Gpu.copy_texture(mut enc, tex3d, tex3d_short)) is .Err(.InvalidDesc)
+        gpu.Gpu.copy_buf_to_tex_region(mut enc, upload, 0u64, lay8, tex2d, gpu.TextureRegion { mip_level: 0u32 })?
+        gpu.Gpu.copy_buf_to_tex_region(mut enc, upload, 256u64, lay4, tex2d, gpu.TextureRegion { mip_level: 1u32 })?
+        gpu.Gpu.copy_buf_to_tex_region(mut enc, upload, 320u64, lay2, tex2d, gpu.TextureRegion { mip_level: 2u32 })?
+        gpu.Gpu.copy_buf_to_tex_region(mut enc, upload, 336u64, lay1, tex2d, gpu.TextureRegion { mip_level: 3u32 })?
+        gpu.Gpu.copy_buf_to_tex_region(mut enc, upload, 448u64, lay4, tex_arr, gpu.TextureRegion {
+            base_layer: 2u32,
+        })?
+        gpu.Gpu.copy_buf_to_tex_region(mut enc, upload, 512u64, lay4, tex3d, gpu.TextureRegion {
+            origin_z: 0u32, depth: 1u32,
+        })?
+        gpu.Gpu.copy_buf_to_tex_region(mut enc, upload, 576u64, lay4, tex3d, gpu.TextureRegion {
+            origin_z: 1u32, depth: 1u32,
+        })?
+        gpu.Gpu.copy_buf_to_tex_region(mut enc, upload, 640u64, lay4, tex3d, gpu.TextureRegion {
+            origin_z: 2u32, depth: 1u32,
+        })?
+        gpu.Gpu.copy_buf_to_tex_region(mut enc, upload, 704u64, lay4, tex3d, gpu.TextureRegion {
+            origin_z: 3u32, depth: 1u32,
+        })?
+        gpu.Gpu.barrier(mut enc, .All)?
+        gpu.Gpu.copy_tex_to_buf_region(mut enc, tex2d, gpu.TextureRegion { mip_level: 0u32 }, readback, 0u64, lay8)?
+        gpu.Gpu.copy_tex_to_buf_region(mut enc, tex2d, gpu.TextureRegion { mip_level: 1u32 }, readback, 256u64, lay4)?
+        gpu.Gpu.copy_tex_to_buf_region(mut enc, tex2d, gpu.TextureRegion { mip_level: 2u32 }, readback, 320u64, lay2)?
+        gpu.Gpu.copy_tex_to_buf_region(mut enc, tex2d, gpu.TextureRegion { mip_level: 3u32 }, readback, 336u64, lay1)?
+        gpu.Gpu.copy_tex_to_buf_region(mut enc, tex_arr, gpu.TextureRegion { base_layer: 2u32 }, readback, 640u64, lay4)?
+        gpu.Gpu.copy_tex_to_buf_region(mut enc, tex3d, gpu.TextureRegion {
+            origin_z: 2u32, depth: 1u32,
+        }, readback, 704u64, lay4)?
+        gpu.Gpu.barrier(mut enc, .All)?
+        gpu.Gpu.copy_buf_to_tex_region(mut enc, upload, 384u64, lay2, tex2d, gpu.TextureRegion {
+            origin_x: 2u32, origin_y: 2u32,
+        })?
+        gpu.Gpu.barrier(mut enc, .All)?
+        gpu.Gpu.copy_tex_to_buf_region(mut enc, tex2d, gpu.TextureRegion { mip_level: 0u32 }, readback, 384u64, lay8)?
+    }
+    let cmd = gpu.Gpu.finish(move enc)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+
+    let out = conformance_read_bytes(readback, 1024u64)?
+    for m in 0..4u32 {
+        let base = mip_offsets[m.to_u64()]
+        let edge = (8u32 >> m).to_u64()
+        let size = edge * edge * 4u64
+        for i in 0..size {
+            assert out[base + i] == upload_bytes[base + i]
+        }
+    }
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let dst = 384u64 + (y.to_u64() * 8u64 + x.to_u64()) * 4u64
+            let src = if x >= 2u32 && x < 4u32 && y >= 2u32 && y < 4u32 {
+                sub_off + ((y - 2u32).to_u64() * 2u64 + (x - 2u32).to_u64()) * 4u64
+            } else {
+                (y.to_u64() * 8u64 + x.to_u64()) * 4u64
+            }
+            for j in 0..4u64 {
+                assert out[dst + j] == upload_bytes[src + j]
+            }
+        }
+    }
+    for i in 0..64u64 {
+        assert out[640u64 + i] == upload_bytes[arr_off + i]
+    }
+    for i in 0..64u64 {
+        assert out[704u64 + i] == upload_bytes[vol_off + 128u64 + i]
+    }
+}
+
+priv fn run_texture_view_and_attachment(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let .Some(lay4) = gpu.RowLayout.tight(4u32, 4u32, 4u32) else { assert false; return }
+    let .Some(scissor4) = gpu.DeviceBox.new(0u32, 0u32, 4u32, 4u32) else { assert false; return }
+    let total4 = lay4.total_bytes()
+
+    let tex2d = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32, height: 8u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED),
+        mip_levels: 2u32,
+    })?
+    defer gpu.Gpu.destroy_texture(move tex2d)
+    let mip_view = gpu.Gpu.create_texture_view(tex2d, gpu.TextureViewDesc {
+        base_mip: 1u32, mip_count: .Some(1u32),
+    })?
+    defer gpu.Gpu.destroy_texture_view(move mip_view)
+    assert mip_view.width() == 4u32 && mip_view.height() == 4u32
+
+    let uniform = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 32u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move uniform)
+    let uniform_bytes = conformance_quad_uniform(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32)
+    gpu.Gpu.write_buffer(mut uniform, 0u64, uniform_bytes.view_of())?
+    let uniform_group = conformance_uniform_group(uniform, 0u64, 32u64)?
+    defer gpu.Gpu.destroy_bind_group(move uniform_group)
+    let readback = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: total4
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        memory: .Readback
+    })?
+    defer gpu.Gpu.destroy_buffer(move readback)
+    let sampler = gpu.Gpu.create_sampler(gpu.SamplerDesc {
+        mag_filter: .Nearest
+        min_filter: .Nearest
+        mipmap_filter: .Nearest
+        address_u: .ClampToEdge
+        address_v: .ClampToEdge
+        address_w: .ClampToEdge
+    })?
+    defer gpu.Gpu.destroy_sampler(move sampler)
+
+    let vs_bytes = conformance_quad_vs_bytes(suite)
+    let fs_bytes = conformance_quad_fs_bytes(suite)
+    let targets = [gpu.ColorTargetState { format: .Rgba8Unorm }]
+    let quad_pipe = conformance_graphics_pipeline(
+        suite, vs_bytes.view_of(), fs_bytes.view_of(), targets, gpu.GraphicsPipelineDesc {},
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move quad_pipe)
+
+    let e1 = gpu.Gpu.begin_encoder()?
+    let b1 = gpu.Gpu.begin_render_builder(move e1)?
+    {
+        errdefer conformance_abort_render_builder(move b1)
+        gpu.Gpu.add_color_view_attachment(mut b1, mip_view, .Clear, .Store, gpu.ClearColor {
+            r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32,
+        })?
+    }
+    let rp1 = gpu.Gpu.start_render(move b1)?
+    {
+        errdefer conformance_abort_render_pass(move rp1)
+        gpu.Gpu.set_render_pipeline(mut rp1, quad_pipe)?
+        gpu.Gpu.set_viewport(mut rp1, gpu.Viewport { x: 0.0f32, y: 0.0f32, width: 4.0f32, height: 4.0f32 })?
+        gpu.Gpu.set_scissor(mut rp1, scissor4)?
+        gpu.Gpu.set_render_bind_group(mut rp1, 0u32, uniform_group)?
+        gpu.Gpu.draw(mut rp1, 3u32, 1u32, 0u32, 0u32)?
+    }
+    let e1b = gpu.Gpu.end_render(move rp1)?
+    {
+        errdefer gpu.Gpu.discard_encoder(move e1b)
+        gpu.Gpu.barrier(mut e1b, .All)?
+        gpu.Gpu.copy_tex_to_buf_region(mut e1b, tex2d, gpu.TextureRegion { mip_level: 1u32 }, readback, 0u64, lay4)?
+    }
+    let cmd1 = gpu.Gpu.finish(move e1b)?
+    let f1 = gpu.Gpu.submit(move cmd1)?
+    gpu.Gpu.wait_fence(f1)?
+    let mip_out = conformance_read_bytes(readback, total4)?
+    if suite.executes_shaders {
+        assert conformance_pixel_is(mip_out.view_of(), 0u64, 255u8, 0u8, 0u8, 255u8)
+        let last = 3u64 * lay4.aligned_bpr() + 3u64 * 4u64
+        assert conformance_pixel_is(mip_out.view_of(), last, 255u8, 0u8, 0u8, 255u8)
+    }
+
+    let sample_vs = conformance_sample_vs_bytes(suite)
+    let sample_fs = conformance_sample_fs_bytes(suite)
+    let sample_pipe = conformance_graphics_pipeline(
+        suite, sample_vs.view_of(), sample_fs.view_of(), targets, gpu.GraphicsPipelineDesc {},
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move sample_pipe)
+    let alias_group = conformance_sample_view_group(uniform, mip_view, sampler)?
+    defer gpu.Gpu.destroy_bind_group(move alias_group)
+
+    let ea = gpu.Gpu.begin_encoder()?
+    let ba = gpu.Gpu.begin_render_builder(move ea)?
+    {
+        errdefer conformance_abort_render_builder(move ba)
+        gpu.Gpu.add_color_view_attachment(mut ba, mip_view, .Clear, .Store, gpu.ClearColor {
+            r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32,
+        })?
+    }
+    let rpa = gpu.Gpu.start_render(move ba)?
+    let pipe_err: Option<gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut rpa, sample_pipe)?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match pipe_err {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let alias_err: Option<gpu.Error> = try {
+        gpu.Gpu.set_render_bind_group(mut rpa, 0u32, alias_group)?
+        Option<gpu.Error>.None
+    } catch { e => Option.Some(e) }
+    match alias_err {
+        .Some(e) => assert e is .InvalidUsage,
+        .None => assert false,
+    }
+    conformance_abort_render_pass(move rpa)
+
+    let tex_arr = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 4u32, height: 4u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_COPY_DST),
+        dimension: .D2Array, depth_or_layers: 2u32,
+    })?
+    defer gpu.Gpu.destroy_texture(move tex_arr)
+    let layer_view = gpu.Gpu.create_texture_view(tex_arr, gpu.TextureViewDesc {
+        dimension: .Some(.D2), base_layer: 1u32, layer_count: .Some(1u32),
+    })?
+    defer gpu.Gpu.destroy_texture_view(move layer_view)
+    assert layer_view.width() == 4u32 && layer_view.height() == 4u32
+
+    let upload = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 128u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move upload)
+    let layer_bytes: Vec<u8> = Vec.filled(128u64, 0u8)
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let off = (y.to_u64() * 4u64 + x.to_u64()) * 4u64
+            layer_bytes[off] = 255u8
+            layer_bytes[off + 1u64] = 0u8
+            layer_bytes[off + 2u64] = 0u8
+            layer_bytes[off + 3u64] = 255u8
+            let off1 = 64u64 + off
+            layer_bytes[off1] = 0u8
+            layer_bytes[off1 + 1u64] = 255u8
+            layer_bytes[off1 + 2u64] = 0u8
+            layer_bytes[off1 + 3u64] = 255u8
+        }
+    }
+    gpu.Gpu.write_buffer(mut upload, 0u64, layer_bytes.view_of())?
+    let eu = gpu.Gpu.begin_encoder()?
+    {
+        errdefer gpu.Gpu.discard_encoder(move eu)
+        gpu.Gpu.copy_buf_to_tex_region(mut eu, upload, 0u64, lay4, tex_arr, gpu.TextureRegion { base_layer: 0u32 })?
+        gpu.Gpu.copy_buf_to_tex_region(mut eu, upload, 64u64, lay4, tex_arr, gpu.TextureRegion { base_layer: 1u32 })?
+    }
+    let cmdu = gpu.Gpu.finish(move eu)?
+    let fu = gpu.Gpu.submit(move cmdu)?
+    gpu.Gpu.wait_fence(fu)?
+
+    let view_group = conformance_sample_view_group(uniform, layer_view, sampler)?
+    defer gpu.Gpu.destroy_bind_group(move view_group)
+    let target = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 4u32, height: 4u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC),
+    })?
+    defer gpu.Gpu.destroy_texture(move target)
+    let e2 = gpu.Gpu.begin_encoder()?
+    let rp2 = gpu.Gpu.begin_render(move e2, target, .Clear, .Store, gpu.ClearColor {
+        r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32,
+    })?
+    {
+        errdefer conformance_abort_render_pass(move rp2)
+        gpu.Gpu.set_render_pipeline(mut rp2, sample_pipe)?
+        gpu.Gpu.set_viewport(mut rp2, gpu.Viewport { x: 0.0f32, y: 0.0f32, width: 4.0f32, height: 4.0f32 })?
+        gpu.Gpu.set_scissor(mut rp2, scissor4)?
+        gpu.Gpu.set_render_bind_group(mut rp2, 0u32, view_group)?
+        gpu.Gpu.draw(mut rp2, 3u32, 1u32, 0u32, 0u32)?
+    }
+    let e2b = gpu.Gpu.end_render(move rp2)?
+    {
+        errdefer gpu.Gpu.discard_encoder(move e2b)
+        gpu.Gpu.barrier(mut e2b, .All)?
+        gpu.Gpu.copy_tex_to_buf_region(mut e2b, target, gpu.TextureRegion {}, readback, 0u64, lay4)?
+    }
+    let cmd2 = gpu.Gpu.finish(move e2b)?
+    let f2 = gpu.Gpu.submit(move cmd2)?
+    gpu.Gpu.wait_fence(f2)?
+    let sample_out = conformance_read_bytes(readback, total4)?
+    if suite.executes_shaders {
+        for off in [0u64, 3u64 * lay4.aligned_bpr() + 3u64 * 4u64] {
+            assert conformance_near_u8(sample_out[off], 0u8)
+            assert conformance_near_u8(sample_out[off + 1u64], 255u8)
+            assert conformance_near_u8(sample_out[off + 2u64], 0u8)
+            assert conformance_near_u8(sample_out[off + 3u64], 255u8)
+        }
+    }
+}
+
+priv fn run_view_lifetimes() needs { gpu.Gpu } fails { gpu.Error } {
+    let desc = gpu.TextureDesc {
+        width: 4u32, height: 4u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_STORAGE),
+    }
+    let parent = gpu.Gpu.create_texture(desc)?
+    let view = {
+        errdefer gpu.Gpu.destroy_texture(move parent)
+        let first = gpu.Gpu.create_texture_view(parent, gpu.TextureViewDesc {})?
+        let pending = {
+            errdefer gpu.Gpu.destroy_texture_view(move first)
+            let b = gpu.Gpu.begin_render_builder(gpu.Gpu.begin_encoder()?)?
+            errdefer conformance_abort_render_builder(move b)
+            gpu.Gpu.add_color_view_attachment(mut b, first, .Clear, .Store, gpu.ClearColor {})?
+            move b
+        }
+        gpu.Gpu.destroy_texture_view(move first)
+        let next = {
+            errdefer conformance_abort_render_builder(move pending)
+            gpu.Gpu.create_texture_view(parent, gpu.TextureViewDesc {})?
+        }
+        // Reusing the attachment slot must not revive the retired view.
+        let rejected = try {
+            let pass = gpu.Gpu.start_render(move pending)?
+            conformance_abort_render_pass(move pass)
+            false
+        } catch { e => e is .InvalidHandle }
+        assert rejected
+        move next
+    }
+    defer gpu.Gpu.destroy_texture_view(move view)
+    gpu.Gpu.destroy_texture(move parent)
+    let replacement = gpu.Gpu.create_texture(desc)?
+    defer gpu.Gpu.destroy_texture(move replacement)
+    // Discarding a builder leaves the encoder independent of the proposed attachments.
+    let restored = {
+        let v = gpu.Gpu.create_texture_view(replacement, gpu.TextureViewDesc {})?
+        defer gpu.Gpu.destroy_texture_view(move v)
+        let discarded = gpu.Gpu.begin_render_builder(gpu.Gpu.begin_encoder()?)?
+        {
+            errdefer conformance_abort_render_builder(move discarded)
+            gpu.Gpu.add_color_view_attachment(mut discarded, v, .Clear, .Store, gpu.ClearColor {})?
+        }
+        gpu.Gpu.discard_render_builder(move discarded)
+    }
+    let cmd = gpu.Gpu.finish(move restored)?
+    gpu.Gpu.wait_fence(gpu.Gpu.submit(move cmd)?)?
+    let group = gpu.Gpu.begin_bind_group()?
+    defer gpu.Gpu.discard_bind_group(move group)
+    assert (try gpu.Gpu.bind_texture_view(mut group, 0u32, view)) is .Err(.InvalidHandle)
+    assert (try gpu.Gpu.bind_storage_texture_view(mut group, 1u32, view, .ReadWrite)) is .Err(.InvalidHandle)
+    let b = gpu.Gpu.begin_render_builder(gpu.Gpu.begin_encoder()?)?
+    defer conformance_abort_render_builder(move b)
+    assert (try gpu.Gpu.add_color_view_attachment(mut b, view, .Clear, .Store, gpu.ClearColor {})) is .Err(.InvalidHandle)
+}
+
+priv fn run_depth_only_reversed_z_and_bias(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let .Some(lay8) = gpu.RowLayout.new(8u32, 8u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else { assert false; return }
+    let .Some(scissor8) = gpu.DeviceBox.new(0u32, 0u32, 8u32, 8u32) else { assert false; return }
+    let total = lay8.total_bytes()
+
+    let cmp_sampler = gpu.Gpu.create_sampler(gpu.SamplerDesc { compare: .Some(.GreaterEqual) })?
+    gpu.Gpu.destroy_sampler(move cmp_sampler)
+
+    let depth_tex = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32, height: 8u32, format: .Depth32Float,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+    })?
+    defer gpu.Gpu.destroy_texture(move depth_tex)
+    let depth_view = gpu.Gpu.create_texture_view(depth_tex, gpu.TextureViewDesc {})?
+    defer gpu.Gpu.destroy_texture_view(move depth_view)
+    let color = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32, height: 8u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC),
+    })?
+    defer gpu.Gpu.destroy_texture(move color)
+    let uniform = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 768u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move uniform)
+    let tri_uniform = conformance_quad_uniform(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32)
+    let red_uniform = conformance_quad_uniform(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.2f32)
+    let green_uniform = conformance_quad_uniform(0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.8f32)
+    gpu.Gpu.write_buffer(mut uniform, 0u64, tri_uniform.view_of())?
+    gpu.Gpu.write_buffer(mut uniform, 256u64, red_uniform.view_of())?
+    gpu.Gpu.write_buffer(mut uniform, 512u64, green_uniform.view_of())?
+    let tri_group = conformance_uniform_group(uniform, 0u64, 32u64)?
+    defer gpu.Gpu.destroy_bind_group(move tri_group)
+    let red_group = conformance_uniform_group(uniform, 256u64, 32u64)?
+    defer gpu.Gpu.destroy_bind_group(move red_group)
+    let green_group = conformance_uniform_group(uniform, 512u64, 32u64)?
+    defer gpu.Gpu.destroy_bind_group(move green_group)
+    let readback = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: total
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        memory: .Readback
+    })?
+    defer gpu.Gpu.destroy_buffer(move readback)
+
+    let vs_bytes = conformance_quad_vs_bytes(suite)
+    let fs_bytes = conformance_quad_fs_bytes(suite)
+    let depth_vs = gpu.Gpu.compile_shader(suite.format, vs_bytes.view_of())?
+    defer gpu.Gpu.destroy_shader(move depth_vs)
+    let empty_vbs: [gpu.VertexBufferLayout] = []
+    let empty_attrs: [gpu.VertexAttribute] = []
+    let depth_pipe = gpu.Gpu.create_depth_pipeline(
+        depth_vs, suite.vs_entry, empty_vbs, empty_attrs,
+        gpu.GraphicsPipelineDesc {
+            depth_stencil: .Some(gpu.DepthStencilState {
+                format: .Depth32Float
+                depth_write: true
+                depth_compare: .GreaterEqual
+                depth_bias: -2i32
+                depth_bias_slope_scale: -1.5f32
+            })
+            push_constant_bytes: 4u32
+        },
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move depth_pipe)
+
+    let e1 = gpu.Gpu.begin_encoder()?
+    let b1 = gpu.Gpu.begin_render_builder(move e1)?
+    {
+        errdefer conformance_abort_render_builder(move b1)
+        gpu.Gpu.set_depth_view_attachment(mut b1, depth_view, gpu.DepthAttachmentDesc {
+            depth_load: .Clear, depth_store: .Store, clear_depth: 0.0f32,
+        })?
+    }
+    let rp1 = gpu.Gpu.start_render(move b1)?
+    {
+        errdefer conformance_abort_render_pass(move rp1)
+        gpu.Gpu.set_render_pipeline(mut rp1, depth_pipe)?
+        gpu.Gpu.set_render_push_constants(mut rp1, 0u32, [0u8; 4])?
+        gpu.Gpu.set_viewport(mut rp1, gpu.Viewport { x: 0.0f32, y: 0.0f32, width: 8.0f32, height: 8.0f32 })?
+        gpu.Gpu.set_scissor(mut rp1, scissor8)?
+        gpu.Gpu.set_render_bind_group(mut rp1, 0u32, tri_group)?
+        gpu.Gpu.draw(mut rp1, 3u32, 1u32, 0u32, 0u32)?
+    }
+    let e1b = gpu.Gpu.end_render(move rp1)?
+    let cmd1 = gpu.Gpu.finish(move e1b)?
+    let f1 = gpu.Gpu.submit(move cmd1)?
+    gpu.Gpu.wait_fence(f1)?
+
+    let targets = [gpu.ColorTargetState { format: .Rgba8Unorm }]
+    let color_pipe = conformance_graphics_pipeline(
+        suite, vs_bytes.view_of(), fs_bytes.view_of(), targets,
+        gpu.GraphicsPipelineDesc {
+            depth_stencil: .Some(gpu.DepthStencilState {
+                format: .Depth32Float
+                depth_write: true
+                depth_compare: .GreaterEqual
+            })
+        },
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move color_pipe)
+
+    let e2 = gpu.Gpu.begin_encoder()?
+    let b2 = gpu.Gpu.begin_render_builder(move e2)?
+    {
+        errdefer conformance_abort_render_builder(move b2)
+        gpu.Gpu.add_color_attachment(mut b2, color, .Clear, .Store, gpu.ClearColor {
+            r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32,
+        })?
+        gpu.Gpu.set_depth_view_attachment(mut b2, depth_view, gpu.DepthAttachmentDesc {
+            depth_load: .Load, depth_store: .Store, clear_depth: 0.0f32,
+        })?
+    }
+    let rp2 = gpu.Gpu.start_render(move b2)?
+    {
+        errdefer conformance_abort_render_pass(move rp2)
+        gpu.Gpu.set_render_pipeline(mut rp2, color_pipe)?
+        gpu.Gpu.set_viewport(mut rp2, gpu.Viewport { x: 0.0f32, y: 0.0f32, width: 8.0f32, height: 8.0f32 })?
+        gpu.Gpu.set_scissor(mut rp2, scissor8)?
+        gpu.Gpu.set_render_bind_group(mut rp2, 0u32, green_group)?
+        gpu.Gpu.draw(mut rp2, 3u32, 1u32, 0u32, 0u32)?
+        gpu.Gpu.set_render_bind_group(mut rp2, 0u32, red_group)?
+        gpu.Gpu.draw(mut rp2, 3u32, 1u32, 0u32, 0u32)?
+    }
+    let e2b = gpu.Gpu.end_render(move rp2)?
+    {
+        errdefer gpu.Gpu.discard_encoder(move e2b)
+        gpu.Gpu.barrier(mut e2b, .All)?
+        gpu.Gpu.copy_tex_to_buf(mut e2b, color, readback, 0u64, lay8)?
+    }
+    let cmd2 = gpu.Gpu.finish(move e2b)?
+    let f2 = gpu.Gpu.submit(move cmd2)?
+    gpu.Gpu.wait_fence(f2)?
+    let image = conformance_read_bytes(readback, total)?
+    if suite.executes_shaders {
+        let last = 7u64 * lay8.aligned_bpr() + 7u64 * 4u64
+        for off in [0u64, last] {
+            assert conformance_pixel_is(image.view_of(), off, 0u8, 255u8, 0u8, 255u8)
+        }
+    }
+
+    let transient_usage = gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_TRANSIENT)
+    if suite.backend is .Metal {
+        let rejected = try {
+            let t = gpu.Gpu.create_texture(gpu.TextureDesc {
+                width: 8u32, height: 1u32, dimension: .D1, format: .Rgba8Unorm, usage: transient_usage,
+            })?
+            gpu.Gpu.destroy_texture(move t)
+            false
+        } catch { e => e is .Unsupported }
+        assert rejected
+        for dim in [gpu.TextureDimension.D3, gpu.TextureDimension.Cube] {
+            let t = gpu.Gpu.create_texture(gpu.TextureDesc {
+                width: 8u32, height: 8u32, dimension: dim, depth_or_layers: 6u32,
+                format: .Rgba8Unorm, usage: transient_usage,
+            })?
+            gpu.Gpu.destroy_texture(move t)
+        }
+    }
+    let tcol_msaa = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32, height: 8u32, format: .Rgba8Unorm,
+        usage: transient_usage, samples: 4u32,
+    })?
+    defer gpu.Gpu.destroy_texture(move tcol_msaa)
+    let tdep_msaa = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32, height: 8u32, format: .Depth32Float,
+        usage: transient_usage, samples: 4u32,
+    })?
+    defer gpu.Gpu.destroy_texture(move tdep_msaa)
+    let resolve_tex = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32, height: 8u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC),
+    })?
+    defer gpu.Gpu.destroy_texture(move resolve_tex)
+
+    let msaa_pipe = conformance_graphics_pipeline(
+        suite, vs_bytes.view_of(), fs_bytes.view_of(), targets,
+        gpu.GraphicsPipelineDesc {
+            samples: 4u32,
+            depth_stencil: .Some(gpu.DepthStencilState {
+                format: .Depth32Float
+                depth_write: false
+                depth_compare: .Always
+            })
+        },
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move msaa_pipe)
+
+    let e3 = gpu.Gpu.begin_encoder()?
+    let b3 = gpu.Gpu.begin_render_builder(move e3)?
+    {
+        errdefer conformance_abort_render_builder(move b3)
+        gpu.Gpu.add_color_attachment_resolve(mut b3, tcol_msaa, resolve_tex, .Clear, .Discard, gpu.ClearColor {
+            r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32,
+        })?
+        gpu.Gpu.set_depth_attachment(mut b3, tdep_msaa, gpu.DepthAttachmentDesc {
+            depth_load: .Clear, depth_store: .Discard, clear_depth: 1.0f32,
+        })?
+    }
+    let rp3 = gpu.Gpu.start_render(move b3)?
+    {
+        errdefer conformance_abort_render_pass(move rp3)
+        gpu.Gpu.set_render_pipeline(mut rp3, msaa_pipe)?
+        gpu.Gpu.set_viewport(mut rp3, gpu.Viewport { x: 0.0f32, y: 0.0f32, width: 8.0f32, height: 8.0f32 })?
+        gpu.Gpu.set_scissor(mut rp3, scissor8)?
+        gpu.Gpu.set_render_bind_group(mut rp3, 0u32, green_group)?
+        gpu.Gpu.draw(mut rp3, 3u32, 1u32, 0u32, 0u32)?
+    }
+    let e3b = gpu.Gpu.end_render(move rp3)?
+    {
+        errdefer gpu.Gpu.discard_encoder(move e3b)
+        gpu.Gpu.barrier(mut e3b, .All)?
+        gpu.Gpu.copy_tex_to_buf(mut e3b, resolve_tex, readback, 0u64, lay8)?
+    }
+    let cmd3 = gpu.Gpu.finish(move e3b)?
+    let f3 = gpu.Gpu.submit(move cmd3)?
+    gpu.Gpu.wait_fence(f3)?
+    let resolved = conformance_read_bytes(readback, total)?
+    if suite.executes_shaders {
+        let last = 7u64 * lay8.aligned_bpr() + 7u64 * 4u64
+        for off in [0u64, last] {
+            assert conformance_pixel_is(resolved.view_of(), off, 0u8, 255u8, 0u8, 255u8)
+        }
+    }
+
+    let bt_enc = gpu.Gpu.begin_encoder()?
+    let bt_b = gpu.Gpu.begin_render_builder(move bt_enc)?
+    let bad_load = try {
+        gpu.Gpu.add_color_attachment(mut bt_b, tcol_msaa, .Load, .Discard, gpu.ClearColor {})?
+        false
+    } catch { e => e is .InvalidUsage }
+    let bad_store = try {
+        gpu.Gpu.add_color_attachment(mut bt_b, tcol_msaa, .Clear, .Store, gpu.ClearColor {})?
+        false
+    } catch { e => e is .InvalidUsage }
+    let bt_enc2 = gpu.Gpu.discard_render_builder(move bt_b)
+    gpu.Gpu.discard_encoder(move bt_enc2)
+    assert bad_load && bad_store
+}
+
+priv fn run_flat_by_kind_and_high_binding(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let .Some(lay4) = gpu.RowLayout.tight(4u32, 4u32, 4u32) else { assert false; return }
+    let .Some(lay8) = gpu.RowLayout.new(8u32, 8u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else { assert false; return }
+    let .Some(scissor8) = gpu.DeviceBox.new(0u32, 0u32, 8u32, 8u32) else { assert false; return }
+    let total8 = lay8.total_bytes()
+
+    let vs_bytes = conformance_flat_vs_bytes(suite)
+    let fs_bytes = conformance_flat_fs_bytes(suite)
+    let targets = [gpu.ColorTargetState { format: .Rgba8Unorm }]
+    let pipe = conformance_graphics_pipeline(
+        suite, vs_bytes.view_of(), fs_bytes.view_of(), targets,
+        gpu.GraphicsPipelineDesc { binding_mode: .FlatByKind },
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+
+    let uniform = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: 32u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move uniform)
+    let uniform_bytes = conformance_quad_uniform(0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.5f32)
+    gpu.Gpu.write_buffer(mut uniform, 0u64, uniform_bytes.view_of())?
+    let g0 = conformance_uniform_group(uniform, 0u64, 32u64)?
+    defer gpu.Gpu.destroy_bind_group(move g0)
+
+    let source = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 4u32, height: 4u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_COPY_DST),
+    })?
+    defer gpu.Gpu.destroy_texture(move source)
+    let upload = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: lay4.total_bytes()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move upload)
+    let pixels: Vec<u8> = Vec.filled(lay4.total_bytes(), 0u8)
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let off = y.to_u64() * lay4.aligned_bpr() + x.to_u64() * 4u64
+            pixels[off] = 200u8
+            pixels[off + 1u64] = 100u8
+            pixels[off + 2u64] = 50u8
+            pixels[off + 3u64] = 255u8
+        }
+    }
+    gpu.Gpu.write_buffer(mut upload, 0u64, pixels.view_of())?
+    let eu = gpu.Gpu.begin_encoder()?
+    {
+        errdefer gpu.Gpu.discard_encoder(move eu)
+        gpu.Gpu.copy_buf_to_tex_region(mut eu, upload, 0u64, lay4, source, gpu.TextureRegion {})?
+        gpu.Gpu.barrier(mut eu, .All)?
+    }
+    let cmdu = gpu.Gpu.finish(move eu)?
+    let fu = gpu.Gpu.submit(move cmdu)?
+    gpu.Gpu.wait_fence(fu)?
+    let g1 = conformance_flat_tex_group(source)?
+    defer gpu.Gpu.destroy_bind_group(move g1)
+
+    let sampler = gpu.Gpu.create_sampler(gpu.SamplerDesc {
+        mag_filter: .Nearest
+        min_filter: .Nearest
+        mipmap_filter: .Nearest
+        address_u: .ClampToEdge
+        address_v: .ClampToEdge
+        address_w: .ClampToEdge
+    })?
+    defer gpu.Gpu.destroy_sampler(move sampler)
+    let g2 = conformance_flat_sampler_group(sampler)?
+    defer gpu.Gpu.destroy_bind_group(move g2)
+
+    let target = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 8u32, height: 8u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC),
+    })?
+    defer gpu.Gpu.destroy_texture(move target)
+    let readback = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: total8
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        memory: .Readback
+    })?
+    defer gpu.Gpu.destroy_buffer(move readback)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_render(move enc, target, .Clear, .Store, gpu.ClearColor {
+        r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32,
+    })?
+    {
+        errdefer conformance_abort_render_pass(move pass)
+        if !(suite.backend is .Metal) { gpu.Gpu.set_render_pipeline(mut pass, pipe)? }
+        gpu.Gpu.set_viewport(mut pass, gpu.Viewport { x: 0.0f32, y: 0.0f32, width: 8.0f32, height: 8.0f32 })?
+        gpu.Gpu.set_scissor(mut pass, scissor8)?
+        gpu.Gpu.set_render_bind_group(mut pass, 0u32, g0)?
+        gpu.Gpu.set_render_bind_group(mut pass, 1u32, g1)?
+        gpu.Gpu.set_render_bind_group(mut pass, 2u32, g2)?
+        if suite.backend is .Metal { gpu.Gpu.set_render_pipeline(mut pass, pipe)? }
+        gpu.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)?
+    }
+    let enc2 = gpu.Gpu.end_render(move pass)?
+    {
+        errdefer gpu.Gpu.discard_encoder(move enc2)
+        gpu.Gpu.barrier(mut enc2, .All)?
+        gpu.Gpu.copy_tex_to_buf(mut enc2, target, readback, 0u64, lay8)?
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+    let image = conformance_read_bytes(readback, total8)?
+    if suite.executes_shaders {
+        let last = 7u64 * lay8.aligned_bpr() + 7u64 * 4u64
+        for off in [0u64, last] {
+            assert conformance_near_u8(image[off], 0u8)
+            assert conformance_near_u8(image[off + 1u64], 100u8)
+            assert conformance_near_u8(image[off + 2u64], 0u8)
+            assert conformance_near_u8(image[off + 3u64], 255u8)
+        }
+    }
+}
+
+priv fn conformance_assert_ray_tracing(caps: gpu.RayTracingCapabilities) {
+    if caps.supported {
+        assert caps.acceleration_structure || caps.ray_query || caps.ray_pipeline
+    } else {
+        assert !caps.acceleration_structure
+        assert !caps.ray_query
+        assert !caps.ray_pipeline
+        assert caps.max_recursion_depth == 0u32
+    }
+}
+
+priv fn run_conformance_suite(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    if suite.executes_shaders { run_positive_y(suite)? }
+    if suite.backend is .Vulkan {
+        let rejected = try {
+            let shader = gpu.Gpu.compile_shader_with(gpu.ShaderDesc { format: .Spirv, label: "broken" }, [0u8; 4])?
+            gpu.Gpu.destroy_shader(move shader)
+            false
+        } catch { e => e is .InvalidShader }
+        assert rejected
+        let detail = gpu.Gpu.last_error_detail() ?? ""
+        assert detail.contains("broken") && detail.contains("TooShort")
+    }
+    run_buffer_roundtrip_copy_fill(suite)?
+    run_compute_vec_add(suite)?
+    run_compute_atomic_reduction(suite)?
+    run_compute_indirect_dispatch(suite)?
+    run_compute_push_and_dynamic_uniform(suite)?
+    run_compute_storage_texture(suite)?
+    run_vertex_spans(suite)?
+    run_render_offscreen_and_depth(suite)?
+    run_render_mrt(suite)?
+    run_render_sampled_texture(suite)?
+    run_fence_lifecycle_and_timestamps(suite)?
+    run_texture_copy_and_capabilities(suite)?
+    run_subresource_region_copies(suite)?
+    run_texture_view_and_attachment(suite)?
+    run_view_lifetimes()?
+    run_depth_only_reversed_z_and_bias(suite)?
+    run_flat_by_kind_and_high_binding(suite)?
+}
+
+test "gpu runtime conformance: Gpu.Sim shared suite" {
+    let suite = ShaderSuite {
+        format: .Msl
+        executes_shaders: false
+        cs_entry: "cs_main"
+        vs_entry: "vs_main"
+        fs_entry: "fs_main"
+        backend: .Sim
+    }
+    provide { gpu.Gpu.Sim } {
+        let _ = run_conformance_suite(suite)?
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu runtime conformance: Metal shared suite" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let metal_ok = provide { gpu_runtime.MetalSys } { gpu_runtime.is_metal_device_available() }
+    if !metal_ok {
+        if require_gpu { assert false }
+        return
+    }
+    let suite = ShaderSuite {
+        format: .Msl
+        executes_shaders: true
+        cs_entry: "cs_main"
+        vs_entry: "vs_main"
+        fs_entry: "fs_main"
+        backend: .Metal
+    }
+    provide { gpu_runtime.Metal } {
+        let _ = run_conformance_suite(suite)?
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu runtime conformance: Vulkan shared suite" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let vk_ok = provide { std.Unsafe } {
+        provide { gpu_runtime.VkSys } {
+            gpu_runtime.is_vulkan_available()
+        }
+    }
+    if !vk_ok {
+        if require_gpu { assert false }
+        return
+    }
+    let suite = ShaderSuite {
+        format: .Spirv
+        executes_shaders: true
+        cs_entry: "main"
+        vs_entry: "main"
+        fs_entry: "main"
+        backend: .Vulkan
+    }
+    provide { std.Unsafe } {
+        provide { gpu_runtime.Vulkan } {
+            let _ = run_conformance_suite(suite)?
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu runtime: Metal ray tracing and IoSurface interop capabilities" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let metal_ok = provide { gpu_runtime.MetalSys } { gpu_runtime.is_metal_device_available() }
+    if !metal_ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { gpu_runtime.Metal } {
+        assert gpu.Gpu.capabilities().backend is .Metal
+        conformance_assert_ray_tracing(gpu.RayTracing.ray_tracing_capabilities())
+        assert gpu.Interop.supports_external(.IoSurface)
+        provide { ConformanceLayer } {
+            let .Some(la) = mtl_objc_alloc_init(ConformanceLayer.layer_class()) else { fail gpu.Error.Unsupported }
+            defer mtl_release(la)
+            let .Some(lb) = mtl_objc_alloc_init(ConformanceLayer.layer_class()) else { fail gpu.Error.Unsupported }
+            defer mtl_release(lb)
+            let config = gpu.SurfaceConfig {
+                width: 8u32, height: 8u32, format: .Bgra8Unorm,
+                usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+            }
+            let invalid = config
+            invalid.format = .R32Uint
+            let rejected = try {
+                let bad = gpu.Swapchain.create_surface(.MetalLayer { ptr: metal_raw(la) }, invalid)?
+                gpu.Swapchain.destroy_surface(move bad)
+                false
+            } catch { e => e is .Unsupported }
+            assert rejected
+            let a = gpu.Swapchain.create_surface(.MetalLayer { ptr: metal_raw(la) }, config)?
+            defer gpu.Swapchain.destroy_surface(move a)
+            assert (try gpu.Swapchain.configure_surface(mut a, invalid)) is .Err(.Unsupported)
+            let b = gpu.Swapchain.create_surface(.MetalLayer { ptr: metal_raw(lb) }, config)?
+            defer gpu.Swapchain.destroy_surface(move b)
+            let t = gpu.Swapchain.acquire_texture(mut a)?
+            assert (try gpu.Swapchain.present_texture(mut b, move t)) is .Err(.InvalidUsage)
+            let again = gpu.Swapchain.acquire_texture(mut a)?
+            gpu.Gpu.destroy_texture(move again)
+            for format in [gpu.TextureFormat.Bgra8UnormSrgb, gpu.TextureFormat.Rgba16Float, gpu.TextureFormat.Rgb10A2Unorm] {
+                let other = config
+                other.format = format
+                gpu.Swapchain.configure_surface(mut a, other)?
+                let shown = gpu.Swapchain.acquire_texture(mut a)?
+                gpu.Swapchain.present_texture(mut a, move shown)?
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+priv extern service ConformanceLayer {
+    @objc_class("CAMetalLayer") priv fn layer_class() -> MetalObj
+    @objc("framebufferOnly") priv fn framebuffer_only(layer: MetalObj) -> bool
+    @objc("displaySyncEnabled") priv fn display_sync_enabled(layer: MetalObj) -> bool
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu runtime: Metal compute barrier and zero-count dispatch" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let metal_ok = provide { gpu_runtime.MetalSys } { gpu_runtime.is_metal_device_available() }
+    if !metal_ok {
+        if require_gpu { assert false }
+        return
+    }
+    let suite = ShaderSuite {
+        format: .Msl
+        executes_shaders: true
+        cs_entry: "cs_main"
+        vs_entry: "vs_main"
+        fs_entry: "fs_main"
+        backend: .Metal
+    }
+    provide { gpu_runtime.Metal } {
+        let byte_len: u64 = 256u64
+        let a_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(byte_len)
+        let b_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(byte_len)
+        for i in 0..64u32 {
+            a_bytes.push_u32_le(i + 1u32)
+            b_bytes.push_u32_le(i * 10u32)
+        }
+        let a = gpu.Gpu.create_buffer(gpu.BufferDesc {
+            size: byte_len
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+            memory: .HostVisible
+        })?
+        defer gpu.Gpu.destroy_buffer(move a)
+        let b = gpu.Gpu.create_buffer(gpu.BufferDesc {
+            size: byte_len
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+            memory: .HostVisible
+        })?
+        defer gpu.Gpu.destroy_buffer(move b)
+        let out = gpu.Gpu.create_buffer(gpu.BufferDesc {
+            size: byte_len
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+            memory: .HostVisible
+        })?
+        defer gpu.Gpu.destroy_buffer(move out)
+        gpu.Gpu.write_buffer(mut a, 0u64, a_bytes.view_of())?
+        gpu.Gpu.write_buffer(mut b, 0u64, b_bytes.view_of())?
+        let shader_bytes = conformance_vec_add_bytes(suite)
+        let pipe = conformance_compute_pipeline(
+            suite,
+            shader_bytes.view_of(),
+            gpu.ComputePipelineDesc { workgroup_x: 64u32, workgroup_y: 1u32, workgroup_z: 1u32 },
+        )?
+        defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+        let group = conformance_vec_add_group(a, b, out, byte_len)?
+        defer gpu.Gpu.destroy_bind_group(move group)
+        let enc = gpu.Gpu.begin_encoder()?
+        let pass = gpu.Gpu.begin_compute(move enc)?
+        {
+            errdefer conformance_abort_compute_pass(move pass)
+            gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+            gpu.Gpu.set_compute_bind_group(mut pass, 0u32, group)?
+            gpu.Gpu.dispatch(mut pass, 0u32, 1u32, 1u32)?
+            gpu.Gpu.compute_barrier(mut pass, .All)?
+            gpu.Gpu.dispatch(mut pass, 1u32, 1u32, 1u32)?
+        }
+        let enc2 = gpu.Gpu.end_compute(move pass)?
+        let cmd = gpu.Gpu.finish(move enc2)?
+        let fence = gpu.Gpu.submit(move cmd)?
+        gpu.Gpu.wait_fence(fence)?
+        let values = conformance_read_u32s(out, 64u64)?
+        for i in 0..64u32 {
+            assert values[i.to_u64()] == (i + 1u32) + (i * 10u32)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu runtime: Metal zero-count draw calls" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let metal_ok = provide { gpu_runtime.MetalSys } { gpu_runtime.is_metal_device_available() }
+    if !metal_ok {
+        if require_gpu { assert false }
+        return
+    }
+    let suite = ShaderSuite {
+        format: .Msl
+        executes_shaders: true
+        cs_entry: "cs_main"
+        vs_entry: "vs_main"
+        fs_entry: "fs_main"
+        backend: .Metal
+    }
+    provide { gpu_runtime.Metal } {
+        let color = gpu.Gpu.create_texture(gpu.TextureDesc {
+            width: 8u32, height: 8u32, format: .Rgba8Unorm,
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+        })?
+        defer gpu.Gpu.destroy_texture(move color)
+        let uniform = gpu.Gpu.create_buffer(gpu.BufferDesc {
+            size: 32u64,
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST),
+            memory: .HostVisible,
+        })?
+        defer gpu.Gpu.destroy_buffer(move uniform)
+        let uniform_bytes = conformance_quad_uniform(1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32)
+        gpu.Gpu.write_buffer(mut uniform, 0u64, uniform_bytes.view_of())?
+        let group = conformance_uniform_group(uniform, 0u64, 32u64)?
+        defer gpu.Gpu.destroy_bind_group(move group)
+        let targets: [gpu.ColorTargetState] = [gpu.ColorTargetState { format: .Rgba8Unorm }]
+        let vs_bytes = conformance_quad_vs_bytes(suite)
+        let fs_bytes = conformance_quad_fs_bytes(suite)
+        let pipe = conformance_graphics_pipeline(
+            suite,
+            vs_bytes.view_of(),
+            fs_bytes.view_of(),
+            targets,
+            gpu.GraphicsPipelineDesc {},
+        )?
+        defer gpu.Gpu.destroy_render_pipeline(move pipe)
+        let enc = gpu.Gpu.begin_encoder()?
+        let pass = gpu.Gpu.begin_render(move enc, color, .Clear, .Store, gpu.ClearColor {})?
+        {
+            errdefer conformance_abort_render_pass(move pass)
+            gpu.Gpu.set_render_pipeline(mut pass, pipe)?
+            gpu.Gpu.set_render_bind_group(mut pass, 0u32, group)?
+            gpu.Gpu.draw(mut pass, 0u32, 1u32, 0u32, 0u32)?
+            gpu.Gpu.draw(mut pass, 3u32, 0u32, 0u32, 0u32)?
+        }
+        let enc2 = gpu.Gpu.end_render(move pass)?
+        let cmd = gpu.Gpu.finish(move enc2)?
+        let fence = gpu.Gpu.submit(move cmd)?
+        gpu.Gpu.wait_fence(fence)?
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu runtime: Metal swapchain acquired texture lifecycle" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let metal_ok = provide { gpu_runtime.MetalSys } { gpu_runtime.is_metal_device_available() }
+    if !metal_ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { gpu_runtime.Metal } {
+        assert gpu.Gpu.capabilities().backend is .Metal
+        provide { ConformanceLayer } {
+            let .Some(layer) = mtl_objc_alloc_init(ConformanceLayer.layer_class()) else { fail gpu.Error.Unsupported }
+            defer mtl_release(layer)
+            let config = gpu.SurfaceConfig {
+                width: 8u32, height: 8u32, format: .Bgra8Unorm,
+                usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+            }
+            let surface = gpu.Swapchain.create_surface(.MetalLayer { ptr: metal_raw(layer) }, config)?
+            defer gpu.Swapchain.destroy_surface(move surface)
+            assert ConformanceLayer.framebuffer_only(layer)
+            assert ConformanceLayer.display_sync_enabled(layer)
+            let immediate = config
+            immediate.usage = gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+            immediate.present_mode = .Immediate
+            gpu.Swapchain.configure_surface(mut surface, immediate)?
+            assert !ConformanceLayer.framebuffer_only(layer)
+            assert !ConformanceLayer.display_sync_enabled(layer)
+            gpu.Swapchain.configure_surface(mut surface, config)?
+            assert ConformanceLayer.framebuffer_only(layer)
+            assert ConformanceLayer.display_sync_enabled(layer)
+            let first = gpu.Swapchain.acquire_texture(mut surface)?
+            assert (try gpu.Swapchain.configure_surface(mut surface, config)) is .Err(.InvalidUsage)
+            gpu.Gpu.destroy_texture(move first)
+            let second = gpu.Swapchain.acquire_texture(mut surface)?
+            gpu.Swapchain.present_texture(mut surface, move second)?
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu runtime: Vulkan ray tracing and OpaqueFd interop capabilities" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let vk_ok = provide { std.Unsafe } {
+        provide { gpu_runtime.VkSys } {
+            gpu_runtime.is_vulkan_available()
+        }
+    }
+    if !vk_ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe } {
+        provide { gpu_runtime.Vulkan } {
+            assert gpu.Gpu.capabilities().backend is .Vulkan
+            let rt = gpu.RayTracing.ray_tracing_capabilities()
+            assert !rt.supported
+            conformance_assert_ray_tracing(rt)
+            assert gpu.Gpu.capabilities().ray_tracing == rt
+            assert gpu.Interop.supports_external(.OpaqueFd)
+            assert !gpu.Interop.supports_external(.DmaBuf)
+            let desc = gpu.TextureDesc {
+                width: 16u32, height: 16u32, format: .Rgba8Unorm,
+                usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST),
+            }
+            let ordinary = gpu.Gpu.create_texture(desc)?
+            defer gpu.Gpu.destroy_texture(move ordinary)
+            assert (try gpu.Interop.export_texture(ordinary, .OpaqueFd)) is .Err(.Unsupported)
+            let t = gpu_runtime.VulkanInterop.create_exportable_texture(desc)?
+            defer gpu.Gpu.destroy_texture(move t)
+            let h = gpu.Interop.export_texture(t, .OpaqueFd)?
+            let .OpaqueFd { fd, size, memory_type_index } = h else { fail gpu.Error.InvalidHandle }
+            assert fd >= 0i32 && size > 0u64 && memory_type_index < 32u32
+            for bad in [
+                gpu.ExternalHandle.OpaqueFd { fd, size: size - 1u64, memory_type_index },
+                gpu.ExternalHandle.OpaqueFd { fd, size, memory_type_index: 32u32 },
+            ] {
+                let mismatch = try {
+                    let invalid = gpu.Interop.import_texture(desc, bad)?
+                    gpu.Gpu.destroy_texture(move invalid)
+                    false
+                } catch { e => e is .InvalidDesc }
+                assert mismatch
+            }
+            let imported = gpu.Interop.import_texture(desc, h)?
+            assert imported.width() == desc.width && imported.height() == desc.height
+            gpu.Gpu.destroy_texture(move imported)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu runtime: Native selects Metal on macOS" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let metal_ok = provide { gpu_runtime.MetalSys } { gpu_runtime.is_metal_device_available() }
+    if !metal_ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe } {
+        provide { gpu_runtime.Native } {
+            assert gpu.Gpu.capabilities().backend is .Metal
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu runtime: Native selects Vulkan on Linux" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let vk_ok = provide { std.Unsafe } {
+        provide { gpu_runtime.Native } {
+            gpu_runtime.is_vulkan_available()
+        }
+    }
+    if !vk_ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe } {
+        provide { gpu_runtime.Native } {
+            assert gpu.Gpu.capabilities().backend is .Vulkan
+        }
+    }
+}
+
+/// Pixel centers at x=0, y=+/-0.5 on a 9 by 10 target inside a 9 by 12 image
+/// also exercise the nonzero top offset of an explicit viewport.
+priv fn run_positive_y(suite: ShaderSuite) needs { gpu.Gpu } fails { gpu.Error } {
+    let .Some(layout) = gpu.RowLayout.new(9u32, 12u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else { fail .InvalidDesc }
+    let color = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width: 9u32, height: 12u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC),
+    })?
+    defer gpu.Gpu.destroy_texture(move color)
+    let dst = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: layout.total_bytes(), usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST),
+        memory: .Readback,
+    })?
+    defer gpu.Gpu.destroy_buffer(move dst)
+    let vs = if suite.format is .Msl { std.bytes.of_str(MSL_TOP_VS) } else { spv_to_bytes(SPV_TOP_VS) }
+    let pipe = conformance_graphics_pipeline(
+        suite, vs, conformance_quad_fs_bytes(suite),
+        [gpu.ColorTargetState { format: .Rgba8Unorm }], gpu.GraphicsPipelineDesc {},
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+    for explicit in [false, true] {
+        let pass = gpu.Gpu.begin_render(gpu.Gpu.begin_encoder()?, color, .Clear, .Store, gpu.ClearColor {})?
+        {
+            errdefer conformance_abort_render_pass(move pass)
+            gpu.Gpu.set_render_pipeline(mut pass, pipe)?
+            if explicit {
+                gpu.Gpu.set_viewport(mut pass, gpu.Viewport { x: 0.0f32, y: 1.0f32, width: 9.0f32, height: 10.0f32 })?
+            }
+            gpu.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)?
+        }
+        let enc = gpu.Gpu.end_render(move pass)?
+        {
+            errdefer gpu.Gpu.discard_encoder(move enc)
+            gpu.Gpu.copy_tex_to_buf(mut enc, color, dst, 0u64, layout)?
+        }
+        gpu.Gpu.wait_fence(gpu.Gpu.submit(gpu.Gpu.finish(move enc)?)?)?
+        let image = conformance_read_bytes(dst, layout.total_bytes())?
+        assert conformance_pixel_is(image, 3u64 * layout.aligned_bpr() + 16u64, 255u8, 0u8, 0u8, 255u8)
+        assert conformance_pixel_is(image, 8u64 * layout.aligned_bpr() + 16u64, 0u8, 0u8, 0u8, 255u8)
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "Metal retains compiler diagnostics and runs a pipeline with fast math disabled" {
+    let required = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let available = provide { MetalSys } { is_metal_device_available() }
+    if !available { assert !required; return }
+    provide { Metal } {
+        let rejected = try {
+            let shader = gpu.Gpu.compile_shader(.Msl, "kernel void broken() { missing_identifier = ; }")?
+            gpu.Gpu.destroy_shader(move shader)
+            false
+        } catch { e => e is .InvalidShader }
+        assert rejected
+        let detail = gpu.Gpu.last_error_detail() ?? ""
+        assert detail.contains("error:") && detail.contains("missing_identifier")
+        run_compute_vec_add(ShaderSuite {
+            format: .Msl, backend: .Metal, executes_shaders: true, fast_math: false,
+            cs_entry: "cs_main", vs_entry: "vs_main", fs_entry: "fs_main",
+        })?
+        assert gpu.Gpu.last_error_detail().is_none()
+    }
+}
