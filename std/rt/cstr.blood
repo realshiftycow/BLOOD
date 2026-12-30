@@ -628,6 +628,20 @@ pub fn ffi_cstr_static(s: str) -> u64 {
     p
 }
 
+/// Allocates a NUL-terminated heap copy of `bytes` via `cell_alloc_aligned(n + 1, 16)` so heap
+/// budgets and counters account for it; caller frees with `cell_free_aligned(addr, 16)`.
+/// Traps `TRAP_ARENA_OUT_OF_MEMORY` on `bytes.len() + 1` overflow or allocation failure.
+@overflow(trap)
+pub fn ffi_cstr_heap_copy(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == std.u64.MAX { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0) }
+    let raw = cell_alloc_aligned(n + 1, 16)
+    if raw == 0 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0) }
+    if n > 0 { rt_memcpy(raw, 0, rt_slice_ptr(bytes), 0, n) }
+    rt_store_u8(raw, n, 0)
+    raw
+}
+
 @overflow(trap)
 pub fn ffi_arena_cstr_ptr(raw: u64) -> u64 {
     let _ = ffi_cstr_resolve(raw)

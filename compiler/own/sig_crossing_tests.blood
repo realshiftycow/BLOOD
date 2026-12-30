@@ -3960,3 +3960,52 @@ test "cx_spawn: ForkPublish checks payload portability and requires one type arg
         assert is_mal
     }
 }
+
+test "STD_FFI_BORROWED_CSTR_ORIGIN is pinned, linear, non-copy, !Portable, and !Shareable" {
+    assert tt_derived_origin("std.ffi", "BorrowedCStr") == blood.STD_FFI_BORROWED_CSTR_ORIGIN
+    assert nominal_crossing(blood.STD_FFI_BORROWED_CSTR_ORIGIN) is .Pinned
+    let u64_ty = blood.TyNode.Int { signed: false, bits: 64 }
+    let borrowed_sig = blood.Sig {
+        hash: blood.zero_hash(),
+        types: blood.Types { nodes: [u64_ty] },
+        generics: [],
+        node: blood.SigNode.Struct {
+            origin: blood.STD_FFI_BORROWED_CSTR_ORIGIN,
+            fields: [blood.SigField {
+                name: "addr",
+                ty: blood.Ordinal.of(0),
+                has_default: false,
+                private: true,
+            }],
+            ownership: .Linear,
+            repr: .Transparent,
+        },
+    }
+    assert crossing_nominal_rule(blood.STD_FFI_BORROWED_CSTR_ORIGIN, borrowed_sig) is .Pinned
+    let types = blood.Types {
+        nodes: [blood.TyNode.Named { slot: blood.SlotPath { slots: [0] }, args: [] }],
+    }
+    let env = blood.Sigs {
+        slot: [0],
+        defs: [blood.Hash { a: 41, b: 0, c: 0, d: 0 }],
+        sigs: [borrowed_sig],
+        edges: [[]],
+        names: ["std.ffi.BorrowedCStr"],
+    }
+    let ctx = type_ctx_new(blood.zero_hash(), move types, move env, [])
+    let memo = type_memo_new()
+    let own = type_own_table(ctx, mut memo)
+    assert own[0].linear
+    assert !own[0].copyable
+    let bounds: Vec<blood.SlotBound> = []
+    assert !collect_crossing(ctx, mut memo, blood.Ordinal.of(0), .Portable, 0, mut bounds)?
+    assert !collect_crossing(ctx, mut memo, blood.Ordinal.of(0), .Shareable, 0, mut bounds)?
+    let grants = TypeGrants {
+        def_hash: blood.zero_hash(),
+        copy_params: [],
+        clone_params: [],
+        linear_params: [],
+    }
+    let plain_memo = type_memo_new()
+    assert !ty_plain_state(grants, ctx.types, ctx.env, mut plain_memo, 0, blood.Ordinal.of(0))
+}

@@ -768,6 +768,57 @@ priv fn call_reject_temp_mut_vec_slice(
     ])
 }
 
+@derive(Copy)
+priv enum StdFfiNominalKind {
+    Enum,
+    Struct,
+}
+
+/// Whether `ty_id` is a zero-arg nominal of `want_kind` matching `want_origin` from a vouched
+/// `std` row.
+priv fn call_ty_is_std_ffi(
+    env: Env,
+    types: blood.Types,
+    ty_id: blood.TyId,
+    want_origin: blood.NominalOrigin,
+    want_kind: StdFfiNominalKind,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    let idx = blood.Ordinal.index(ty_id)
+    if idx >= types.nodes.len() { return false }
+    let .Named { slot, args } = types.nodes[idx] else { return false }
+    if args.len() != 0 || !provide_row_trusted(env, slot, true) { return false }
+    let sig = nominal_sig_view(env, slot, at)?
+    match (want_kind, sig.node) {
+        (.Enum, .Enum { origin, .. }) => origin == want_origin
+        (.Struct, .Struct { origin, .. }) => origin == want_origin
+        _ => false
+    }
+}
+
+/// Whether a read-only (`view`) `extern service` argument passes vouched `std.ffi.BorrowedCStr`
+/// directly to a `std.ffi.CStr` parameter. Both cross as `CParam.Handle { nullable: false }`, so
+/// keeping the operand typed `BorrowedCStr` preserves its linear borrow without materializing a
+/// `Copy` `CStr` in Blood.
+priv fn call_foreign_borrowed_cstr(
+    env: Env,
+    s: State,
+    t: Target,
+    p: blood.SigParam,
+    access: blood.Binder,
+    hint: Option<blood.TyId>,
+    actual: blood.TyId,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    if !(access is .View) || !(p.binder is .View) || t.sig.generics.len() != 0 { return false }
+    if !(t.sig.node is .Service { foreign: true, .. }) { return false }
+    let .Some(want) = hint else { return false }
+    call_ty_is_std_ffi(env, s.b.g.types, want, blood.STD_FFI_CSTR_ORIGIN, .Enum, at)?
+        && call_ty_is_std_ffi(
+            env, s.b.g.types, actual, blood.STD_FFI_BORROWED_CSTR_ORIGIN, .Struct, at,
+        )?
+}
+
 priv fn call_arg_checked_at(env: Env, mut s: State, r: Request, t: Target, mut inf: Infer, p: blood.SigParam, m: CMark, n: u32, access: blood.Binder, hint: Option<blood.TyId>, e: std.meta.Expr, i: u64) -> CArg fails { blood.Rejected, blood.Unsupported } {
     let a = site(e)
     let open = node_open(mut s, n)?
@@ -789,6 +840,9 @@ priv fn call_arg_checked_at(env: Env, mut s: State, r: Request, t: Target, mut i
     let array_slice = if open_array_read || (hint is .None && closed_slice_ok) {
         ArraySliceMatch.Allow
     } else { ArraySliceMatch.Reject }
+    if !open && call_foreign_borrowed_cstr(env, s, t, p, access, hint, pre_ty_init, a)? {
+        return v_carg_at(m, pre, access)
+    }
     let param_origin = ExpectOrigin.Param { site: a, index: i.to_u32() }
     infer_bind_node(env, mut s, mut inf, t.sig, t.path, p.ty, pre,
         InferBindPolicy { rel: Rel.from_binder(access), origin: param_origin, array_slice })?

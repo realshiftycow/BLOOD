@@ -88,7 +88,8 @@ pub fn nominal_crossing(origin: blood.NominalOrigin) -> NominalCrossing {
         || origin == blood.STD_RT_THREAD_PTR_ORIGIN || origin == blood.STD_RT_CSTR_PTR_ORIGIN
         || origin == blood.STD_RT_READ_VIEW_ORIGIN || origin == blood.STD_RT_SHM_PTR_ORIGIN
         || origin == blood.STD_RT_SHM_VIEW_ORIGIN || origin == blood.STD_SYS_CF_VIEW_ORIGIN
-        || origin == blood.STD_FFI_CSTR_ORIGIN || origin == blood.STD_PERF_INST_COUNTER_ORIGIN
+        || origin == blood.STD_FFI_CSTR_ORIGIN || origin == blood.STD_FFI_BORROWED_CSTR_ORIGIN
+        || origin == blood.STD_PERF_INST_COUNTER_ORIGIN
         || origin == blood.OBJC_CLASS_ORIGIN || origin == blood.OBJC_SEL_ORIGIN || origin == blood.OBJC_POOL_TOKEN_ORIGIN
         || origin == blood.OBJC_BLOCK_RAW_ORIGIN || origin == blood.OBJC_BLOCK_VIEW_ORIGIN || origin == blood.OBJC_BLOCK_REF_ORIGIN
         || origin == blood.OBJC_BLOCK_ORIGIN || origin == blood.OBJC_ONCE_BLOCK_ORIGIN

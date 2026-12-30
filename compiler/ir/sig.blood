@@ -324,6 +324,12 @@ pub fn is_foreign_ptr_origin(origin: NominalOrigin) -> bool {
 /// Objective-C class, SEL, pool token, block and +1 owned pointers. Minted from their declared
 /// names like the rest and pinned, so no value carrying one crosses a task boundary.
 pub const STD_FFI_CSTR_ORIGIN: NominalOrigin = NominalOrigin { a: 0xec7aee5dbe2e19b3, b: 0x1a5e040468b7b914 }
+/// Scoped `std.ffi.BorrowedCStr` handle origin; pinned and admitted only as an `extern service`
+/// `view` `CStr` argument.
+pub const STD_FFI_BORROWED_CSTR_ORIGIN: NominalOrigin = NominalOrigin {
+    a: 0x509bbfca89dd5154,
+    b: 0xae7c0dfb890c0f11,
+}
 /// `std.ffi.Ctx`'s nominal origin: authenticates callback context tokens in `check` and stamps
 /// `STD_FFI_CTX_FIELD_RANGE` onto `BirStructDef` so user `ffi_ctx` handles stay ordinary handles.
 pub const STD_FFI_CTX_ORIGIN: NominalOrigin = NominalOrigin {

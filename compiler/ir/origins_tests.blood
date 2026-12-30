@@ -53,6 +53,8 @@ test "concurrency and runtime handle origins match blood.origin.v1 derivation" {
     assert STD_RT_ATOMIC_CELL_ORIGIN == derived_origin("std.rt", "AtomicCell")
     assert STD_RT_THREAD_PTR_ORIGIN == derived_origin("std.rt", "ThreadPtr")
     assert STD_RT_CSTR_PTR_ORIGIN == derived_origin("std.rt", "CStrPtr")
+    assert STD_FFI_CSTR_ORIGIN == derived_origin("std.ffi", "CStr")
+    assert STD_FFI_BORROWED_CSTR_ORIGIN == derived_origin("std.ffi", "BorrowedCStr")
     assert STD_RT_READ_VIEW_ORIGIN == derived_origin("std.rt", "ReadView")
     assert STD_RT_SHM_PTR_ORIGIN == derived_origin("std.rt", "ShmPtr")
     assert STD_RT_SHM_VIEW_ORIGIN == derived_origin("std.rt", "ShmView")

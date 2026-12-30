@@ -4645,3 +4645,212 @@ test "foreign: user transparent struct with priv addr field stays an opaque phan
     assert fo_class(env, 3) == .BloodOnly
     assert fo_refused_in(env, fo_op("take_ptr", [fo_view(3)], 0, false), .Param(0), .PtrElem)
 }
+
+@derive(Copy)
+priv enum BorrowedCStrProbeMode {
+    Closed,
+    Expanded,
+}
+
+priv fn borrowed_cstr_probe_verdict(src: str, want: str, mode: BorrowedCStrProbeMode) -> str {
+    try {
+        let p = match mode {
+            .Closed => blood.own.compile_probe_closed(src, want)?
+            .Expanded => blood.own.compile_probe_expanded(src, want)?
+        }
+        if p.verdict != "accepted" { return p.verdict }
+        let checked = blood.own.check_body_full(p.cfg.clone(), p.env, p.callees, .None)?
+        let _ = blood.link.plan_unit(checked, [], p.env)?
+        "ok"
+    } catch {
+        std.Malformed => "malformed"
+        std.NotFound => "not_found"
+        blood.Rejected => "rejected"
+        blood.Unsupported => "unsupported"
+        compiler.InvalidBir => "invalid_bir"
+    }
+}
+
+priv fn borrowed_cstr_fixture() -> str {
+    let lines: Vec<str> = [
+        "namespace std",
+        "trait Discard {}",
+        "namespace std.ffi",
+        "@derive(Copy)",
+        "enum CStr { priv Raw { addr: u64 } }",
+        "@repr(transparent)",
+        "linear struct BorrowedCStr { priv addr: u64 }",
+        "fn end_borrowed(move c: BorrowedCStr) { let BorrowedCStr { addr } = c; let _ = addr }",
+        "@inline",
+        "fn CStr.with_raw<R: ?Discard>(f: (BorrowedCStr) -> R from { f }) -> R {",
+        "    let c = BorrowedCStr { addr: 1u64 }",
+        "    defer end_borrowed(move c)",
+        "    f(c)",
+        "}",
+        "fn CStr.empty() -> CStr { CStr.Raw { addr: 1u64 } }",
+        "namespace app",
+        "struct Hold { c: std.ffi.CStr }",
+        "fn plain_take(p: std.ffi.CStr) -> u64 { let _ = p; 0u64 }",
+        "service LocalSvc { fn take(p: std.ffi.CStr) -> u64 }",
+        "extern service C {",
+        "    fn take_cstr(p: std.ffi.CStr) -> u64 = \"c_take_cstr\"",
+        "    fn take_borrowed(p: std.ffi.BorrowedCStr) -> u64 = \"c_take_borrowed\"",
+        "    fn take_mut_cstr(mut p: std.ffi.CStr) -> u64 = \"c_take_mut_cstr\"",
+        "    fn take_mut_borrowed(mut p: std.ffi.BorrowedCStr) -> u64 = \"c_take_mut_borrowed\"",
+        "    fn take_move_cstr(move p: std.ffi.CStr) -> u64 = \"c_take_move_cstr\"",
+        "    fn take_move_borrowed(move p: std.ffi.BorrowedCStr) -> u64 = \"c_take_move_b\"",
+        "    fn take_opt_cstr(p: std.Option<std.ffi.CStr>) -> u64 = \"c_take_opt_cstr\"",
+        "}",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "BorrowedCStr coerces only at extern service view CStr args and refuses escapes" {
+    let hdr = borrowed_cstr_fixture()
+    let ok_direct = "fn f(c: std.ffi.BorrowedCStr) -> u64 needs { C } { C.take_cstr(c) }\n"
+    assert borrowed_cstr_probe_verdict("${hdr}${ok_direct}", "app.f", .Closed) == "ok"
+
+    let ok_native = "fn f(c: std.ffi.BorrowedCStr) -> u64 needs { C } { C.take_borrowed(c) }\n"
+    assert borrowed_cstr_probe_verdict("${hdr}${ok_native}", "app.f", .Closed) == "ok"
+
+    let ok_with = std.text.join([
+        "fn f() -> u64 needs { C } {",
+        "    std.ffi.CStr.with_raw<u64>({ c => C.take_cstr(c) })",
+        "}",
+        "",
+    ], "\n")
+    assert borrowed_cstr_probe_verdict("${hdr}${ok_with}", "app.f", .Expanded) == "ok"
+
+    let bad_ret_c = std.text.join([
+        "fn f() -> std.ffi.BorrowedCStr {",
+        "    std.ffi.CStr.with_raw<std.ffi.BorrowedCStr>({ c => c })",
+        "}",
+    ], "\n")
+    let bad_ret_view = std.text.join([
+        "fn f() -> view std.ffi.BorrowedCStr {",
+        "    std.ffi.CStr.with_raw<view std.ffi.BorrowedCStr>({ c => c })",
+        "}",
+    ], "\n")
+    let bad_store_outer = std.text.join([
+        "fn f() -> std.ffi.CStr {",
+        "    let out = std.ffi.CStr.empty()",
+        "    let _ = std.ffi.CStr.with_raw<u64>({ c => out = c; 0u64 })",
+        "    out",
+        "}",
+    ], "\n")
+    let bad_cases: Vec<str> = [
+        bad_ret_c,
+        bad_ret_view,
+        bad_store_outer,
+        "fn f(c: std.ffi.BorrowedCStr) -> std.ffi.CStr { let x: std.ffi.CStr = c; x }",
+        "fn f(c: std.ffi.BorrowedCStr) -> std.ffi.CStr { c }",
+        "fn f(c: std.ffi.BorrowedCStr) -> Hold { Hold { c } }",
+        "fn f(c: std.ffi.BorrowedCStr) -> u64 { plain_take(c) }",
+        "fn f(c: std.ffi.BorrowedCStr) -> u64 needs { LocalSvc } { LocalSvc.take(c) }",
+        "fn f(c: std.ffi.BorrowedCStr) -> u64 needs { C } { C.take_cstr(mut c) }",
+        "fn f(c: std.ffi.BorrowedCStr) -> u64 needs { C } { C.take_mut_cstr(mut c) }",
+        "fn f(c: std.ffi.BorrowedCStr) -> u64 needs { C } { C.take_mut_borrowed(mut c) }",
+        "fn f(c: std.ffi.BorrowedCStr) -> u64 needs { C } { C.take_move_cstr(c) }",
+        "fn f(c: std.ffi.BorrowedCStr) -> u64 needs { C } { C.take_move_borrowed(move c) }",
+        "fn f(c: std.ffi.BorrowedCStr) -> u64 needs { C } { C.take_opt_cstr(c) }",
+        "fn f(c: view std.ffi.BorrowedCStr) -> u64 needs { C } { C.take_cstr(c) }",
+    ]
+    let bad_store_borrowed = std.text.join([
+        "fn f() -> std.Option<std.ffi.BorrowedCStr> {",
+        "    let out: std.Option<std.ffi.BorrowedCStr> = .None",
+        "    let _ = std.ffi.CStr.with_raw<u64>({ c => out = .Some(c); 0u64 })",
+        "    out",
+        "}",
+    ], "\n")
+    bad_cases.push(bad_store_borrowed)
+    for body in bad_cases {
+        let verdict = borrowed_cstr_probe_verdict("${hdr}${body}\n", "app.f", .Closed)
+        assert verdict != "ok"
+        assert verdict != "malformed"
+        assert verdict != "not_found"
+    }
+    for idx in [0u64, 1u64, 2u64, bad_cases.len() - 1] {
+        let body = bad_cases[idx]
+        let verdict = borrowed_cstr_probe_verdict("${hdr}${body}\n", "app.f", .Expanded)
+        assert verdict != "ok"
+        assert verdict != "malformed"
+        assert verdict != "not_found"
+    }
+
+    // Also reject unvouched (spoofed) std.ffi rows when package trust metadata is present.
+    let cstr_sig = fo_sig(
+        [blood.TyNode.Int { signed: false, bits: 64 }],
+        .Enum {
+            origin: blood.STD_FFI_CSTR_ORIGIN,
+            variants: [blood.SigVariant {
+                name: "Raw",
+                fields: [blood.SigField {
+                    name: "addr",
+                    ty: fo_ty(0),
+                    has_default: false,
+                    private: true,
+                }],
+                private: true,
+            }],
+            ownership: .Copy,
+        },
+        0,
+    )
+    let borrowed_sig = fo_sig(
+        [blood.TyNode.Int { signed: false, bits: 64 }],
+        .Struct {
+            origin: blood.STD_FFI_BORROWED_CSTR_ORIGIN,
+            fields: [blood.SigField {
+                name: "addr",
+                ty: fo_ty(0),
+                has_default: false,
+                private: true,
+            }],
+            ownership: .Linear,
+            repr: .Transparent,
+        },
+        0,
+    )
+    let svc_sig = fo_sig(
+        [fo_named(0, [])],
+        .Service {
+            origin: fo_origin(99),
+            ops: [fo_op("take", [fo_view(0)], 0, false)],
+            foreign: true,
+        },
+        0,
+    )
+    let std_pkg = blood.PackageId.of_root("std")
+    let app_pkg = blood.PackageId.of_root("app")
+    let env = Env {
+        d: fx_def([], [fx_slot(2), fx_slot(3), fx_slot(4)], []),
+        sigs: blood.Sigs {
+            slot: [0, 1, 2],
+            defs: [fx_hash(2), fx_hash(3), fx_hash(4)],
+            sigs: [cstr_sig, borrowed_sig, svc_sig.clone()],
+            edges: [[], [], [.Some(0)]],
+        },
+        own: fx_sig([], .Test { params: [] }),
+        own_pkg: .Some(app_pkg),
+        row_pkgs: [std_pkg, std_pkg, app_pkg],
+        row_trusts: [.Std, .Std, .User],
+    }
+    let st = fx_state(env)
+    let cstr_ty = ty(mut st, .Named { slot: blood.SlotPath { slots: [0] }, args: [] }, .Whole)?
+    let bor_ty = ty(mut st, .Named { slot: blood.SlotPath { slots: [1] }, args: [] }, .Whole)?
+    let tgt = Target {
+        callee: .Slot { slot: 2 },
+        path: blood.SlotPath { slots: [2] },
+        sig: svc_sig,
+        receiver: .None,
+    }
+    let vp = fo_view(0)
+    assert call_foreign_borrowed_cstr(env, st, tgt, vp, .View, .Some(cstr_ty), bor_ty, .Whole)?
+    let spoof_b = env.clone()
+    spoof_b.row_trusts = [.Std, .User, .User]
+    assert !call_foreign_borrowed_cstr(spoof_b, st, tgt, vp, .View, .Some(cstr_ty), bor_ty, .Whole)?
+    let spoof_c = env.clone()
+    spoof_c.row_trusts = [.User, .Std, .User]
+    assert !call_foreign_borrowed_cstr(spoof_c, st, tgt, vp, .View, .Some(cstr_ty), bor_ty, .Whole)?
+}

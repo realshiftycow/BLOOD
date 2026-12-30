@@ -32,6 +32,91 @@ pub fn CStr.from_str(s: str) -> CStr needs { std.mem.Arena } fails { std.Malform
     CStr.Raw { addr: std.rt.ffi_cstr_arena(s) }
 }
 
+/// Non-escaping, non-copyable NUL-terminated `const char *` lent for one `CStr.with` or
+/// `CStr.with_bytes` call. Crosses `extern service` `view` `CStr` and `BorrowedCStr` parameters
+/// as `ptr`. The compiler checks Blood borrows only: native callees must not retain the pointer
+/// or expose aliases that outlive the loan through return values, out parameters, or callbacks
+/// (for example, alias-returning string functions such as `strchr`).
+@repr(transparent)
+pub linear struct BorrowedCStr {
+    priv addr: u64,
+}
+
+@repr(C)
+priv struct CStrStack256 {
+    priv bytes: [u8; 256],
+}
+
+@overflow(trap)
+priv fn cstr_stack_addr(s: CStrStack256) -> u64 = @intrinsic("atomic_addr")
+
+priv fn end_borrowed_cstr(move c: BorrowedCStr) {
+    let BorrowedCStr { addr } = c
+    let _ = addr
+}
+
+/// Raw `const char *` address; valid only while the enclosing `CStr.with` call is active.
+pub fn BorrowedCStr.as_ptr(c: BorrowedCStr) -> u64 {
+    std.rt.ffi_arena_cstr_ptr(c.addr)
+}
+
+/// Byte length excluding the trailing NUL.
+pub fn BorrowedCStr.len(c: BorrowedCStr) -> u64 {
+    std.rt.ffi_arena_cstr_len(c.addr)
+}
+
+/// Copies `c` into an owned UTF-8 `str`.
+pub fn BorrowedCStr.to_str(c: BorrowedCStr) -> str fails { std.Malformed } {
+    std.rt.ffi_arena_cstr_to_str(c.addr)?
+}
+
+/// Copies `bytes` and a trailing NUL into a stack buffer (up to `CSTR_STACK_MAX` bytes) or a
+/// scoped heap buffer, and lends it to `f` without needing `std.mem.Arena`. Fails with
+/// `std.Malformed` on the first interior NUL and frees any heap buffer when `f` returns or fails.
+/// The compiler checks Blood borrows only: native callees must not retain the pointer or expose
+/// aliases that outlive the call through results, out parameters, or callbacks (such as `strchr`).
+@inline
+pub fn CStr.with_bytes<R: ?Discard>(
+    bytes: [u8],
+    f: (BorrowedCStr) -> R from { f } fails E,
+) -> R fails { std.Malformed, E } {
+    let n = bytes.len()
+    let nul = std.bytes.find_byte(bytes, 0, n, 0)
+    if nul < n { fail std.Malformed { at: nul } }
+    let on_stack = n <= CSTR_STACK_MAX
+    let stk = CStrStack256 { bytes: [0; 256] }
+    let heap_addr: u64 = if on_stack { 0 } else { std.rt.ffi_cstr_heap_copy(bytes) }
+    defer {
+        if heap_addr != 0 { std.rt.cell_free_aligned(heap_addr, 16) }
+    }
+    let addr = if on_stack {
+        if n > 0 { let _ = std.slice.copy_bytes(mut stk.bytes[0..n], bytes) }
+        stk.bytes[n] = 0
+        cstr_stack_addr(stk)
+    } else {
+        heap_addr
+    }
+    let c = BorrowedCStr { addr }
+    defer end_borrowed_cstr(move c)
+    defer {
+        if on_stack { let _ = std.u64.black_box(cstr_stack_addr(stk)) }
+    }
+    f(c)?
+}
+
+/// Copies `s` and a trailing NUL into a scoped buffer and lends it to `f` without needing
+/// `std.mem.Arena`. Fails with `std.Malformed` on the first interior NUL. The compiler checks
+/// Blood borrows only: native callees must not retain the pointer or expose aliases that outlive
+/// the call through results, out parameters, or callbacks (such as `strchr`).
+@inline
+pub fn CStr.with<R: ?Discard>(
+    s: str,
+    f: (BorrowedCStr) -> R from { f } fails E,
+) -> R fails { std.Malformed, E } {
+    let b: [u8] = s
+    CStr.with_bytes<R>(b, f)?
+}
+
 /// Copies `bytes` and a trailing NUL into the current arena. Rejects any interior NUL.
 pub fn CStr.from_bytes(bytes: [u8]) -> CStr needs { std.mem.Arena } fails { std.Malformed } {
     let nul: u64 = std.bytes.find_byte(bytes, 0u64, bytes.len, 0u8)
