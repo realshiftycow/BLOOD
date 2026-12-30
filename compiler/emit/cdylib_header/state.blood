@@ -593,8 +593,11 @@ priv fn hdr_try_handle_c_type(mut hs: HdrEmitState, ty: u32, def: u32, lh: blood
                 .Missing | .NotHandle => false
             }
         }
-        compiler.BirTypeNode.Enum { .. } => compiler.enum_at(hs.st.module, def) is .Some(at)
-            && hdr_is_enum_handle(hs.st.module, hs.st.module.enums[at.to_u64()])
+        compiler.BirTypeNode.Enum => compiler.enum_at(hs.st.module, def) is .Some(at) && {
+            let e = hs.st.module.enums[at.to_u64()]
+            hdr_is_enum_handle(hs.st.module, e)
+                || compiler.is_null_niche_ptr_option(hs.st.module, e)
+        }
         _ => false
     }
     if !is_handle { return .None }
@@ -616,8 +619,10 @@ priv fn hdr_bir_ty_c_emittable_in(m: compiler.BirModule, target: compiler.LlvmTa
         compiler.BirTypeNode.Scalar { .. } | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Simd { .. } => true
         .Array { elem, len } => len > 0u32 && self(m, target, elem, depth + 1u32, mut max_ok)
         .Struct { def } => compiler.is_transparent_u64_struct(m, ty) || hdr_nominal_c_emittable_in(m, target, def, depth + 1u32, mut max_ok)
-        compiler.BirTypeNode.Enum { def } => (compiler.enum_at(m, def) is .Some(at) && hdr_is_enum_handle(m, m.enums[at.to_u64()]))
-            || hdr_nominal_c_emittable_in(m, target, def, depth + 1u32, mut max_ok)
+        compiler.BirTypeNode.Enum { def } => (compiler.enum_at(m, def) is .Some(at) && {
+            let e = m.enums[at.to_u64()]
+            hdr_is_enum_handle(m, e) || compiler.is_null_niche_ptr_option(m, e)
+        }) || hdr_nominal_c_emittable_in(m, target, def, depth + 1u32, mut max_ok)
         _ => false
     }
 }
@@ -687,7 +692,11 @@ priv fn hdr_ty_reaches_visiting(hs: HdrEmitState, ty: u32, mut seen: Set<u32>) -
             hdr_def_reaches_visiting(hs, def, mut seen)
         }
         compiler.BirTypeNode.Enum { def } => {
-            if compiler.enum_at(hs.st.module, def) is .Some(at) && hdr_is_enum_handle(hs.st.module, hs.st.module.enums[at.to_u64()]) {
+            if compiler.enum_at(hs.st.module, def) is .Some(at) && {
+                let e = hs.st.module.enums[at.to_u64()]
+                hdr_is_enum_handle(hs.st.module, e)
+                    || compiler.is_null_niche_ptr_option(hs.st.module, e)
+            } {
                 return false
             }
             hdr_def_reaches_visiting(hs, def, mut seen)
@@ -741,6 +750,25 @@ priv fn hdr_sig_edge_key(id: u64, edge: HdrSigEdge) -> u64 {
     id * 2u64 + (if edge is .DirectPtr { 1u64 } else { 0u64 })
 }
 
+/// Inner `std.ffi.{Ptr,MutPtr,CFn}` type id when `target` is `std.Option` applied to a single
+/// typed C pointer handle (matched by declared origin), else `Option.None`.
+priv fn hdr_unwrap_sig_option_ptr(
+    sigs: blood.Sigs, row: u32, types: blood.Types, target: u32, args: Vec<blood.TyId>,
+) -> Option<blood.TyId> {
+    if args.len() != 1 || !blood.check.foreign_option(sigs, target) { return .None }
+    let inner = args[0]
+    let idx = blood.Ordinal.index(inner)
+    if idx >= types.nodes.len() { return .None }
+    let blood.TyNode.Named { slot, args: iargs } = types.nodes[idx] else { return .None }
+    if iargs.len() != 1 { return .None }
+    let .Some(hrow) = blood.row_from(sigs, row, slot) else { return .None }
+    if hrow.to_u64() >= sigs.sig_count() { return .None }
+    let blood.SigNode.Struct { origin, .. } = sigs.sig_view(hrow.to_u64()).node else {
+        return .None
+    }
+    if blood.is_foreign_ptr_origin(origin) { .Some(inner) } else { .None }
+}
+
 priv fn hdr_sig_ty_reaches_wrapped(
     mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blood.TyId, edge: HdrSigEdge,
     mut seen_nodes: Set<u64>, mut seen_rows: Set<u64>,
@@ -761,6 +789,9 @@ priv fn hdr_sig_ty_reaches_wrapped(
         blood.TyNode.Named { slot, args } => {
             let .Some(target) = blood.row_from(hs.sigs, row, slot) else { return false }
             if target.to_u64() >= hs.sigs.sig_count() { return false }
+            if hdr_unwrap_sig_option_ptr(hs.sigs, row, types, target, args) is .Some(inner) {
+                return self(mut hs, row, types, inner, .Eager, mut seen_nodes, mut seen_rows)?
+            }
             if args.len() == 1u64 && target.to_u64() < hs.sigs.names.len() {
                 let is_ffi = {
                     let tname = hs.sigs.names[target.to_u64()]

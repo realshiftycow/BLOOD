@@ -1,0 +1,56 @@
+// Migration rules for v0.0.28 (schema_version 1).
+//
+// Struct-field additions and behavioral changes are recorded as type-keyed
+// `.Note` entries because fields are not top-level items.
+
+Migration {
+    schema_version: 1
+    to: "0.0.28"
+    rules: [
+        .Note {
+            symbol: "std.ffi.CFn.from_raw"
+            message: "now returns Option<CFn<F>> (.None on 0); unwrap or propagate the Option"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.CFn.is_null"
+            message: "removed (CFn<F> is non-null); use Option<CFn<F>> or check .raw() == 0"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.CFn.null"
+            message: "removed (CFn<F> is non-null); use Option<CFn<F>>.None (incl. @repr(C))"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.MutPtr.from_raw"
+            message: "now returns Option<MutPtr<T>> (.None on 0); unwrap or propagate the Option"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.MutPtr.is_null"
+            message: "removed (MutPtr<T> is non-null); use Option<MutPtr<T>> or check .raw() == 0"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.MutPtr.null"
+            message: "removed (MutPtr<T> is non-null); use Option<MutPtr<T>>.None (incl. @repr(C))"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.Ptr.from_raw"
+            message: "now returns Option<Ptr<T>> (.None on 0); unwrap or propagate the Option"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.Ptr.is_null"
+            message: "removed (Ptr<T> is non-null); use Option<Ptr<T>> or check .raw() == 0"
+            origin: .Std
+        }
+        .Note {
+            symbol: "std.ffi.Ptr.null"
+            message: "removed (Ptr<T> is non-null); use Option<Ptr<T>>.None (incl. @repr(C))"
+            origin: .Std
+        }
+    ]
+}
