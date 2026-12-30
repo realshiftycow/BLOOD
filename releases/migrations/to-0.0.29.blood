@@ -74,6 +74,9 @@ Migration {
         .Note { symbol: "uint.U512.one", message: "removed; use uint.U512.ONE", origin: .Blood }
         .Note { symbol: "uint.U512.to_hex_bytes_upper", message: "removed; call uint.U512.to_hex_bytes(x, .Upper) or x.to_hex_bytes(.Upper)", origin: .Blood }
         .Note { symbol: "uint.U512.zero", message: "removed; use uint.U512.ZERO", origin: .Blood }
+        .Note { symbol: "xz.compress_with", message: "now returns fails { EncodeError } for invalid options, filters, splits, header modes, and index sizes; add ? or handle EncodeError (Options, Filters, InvalidSplits, InvalidIndexSize, InvalidHeaderMode)", origin: .Blood }
+        .Note { symbol: "xz.EncodeOptions", message: "adds defaulted pub fields lzma, block_size, filters, and header and drops Copy (128 B exceeds the 64 B copy limit; LzmaOptions and BlockFilters stay Copy); existing EncodeOptions { check: ... } literals keep compiling (update exhaustive patterns without ..)", origin: .Blood }
+        .Note { symbol: "xz.Options", message: "adds defaulted pub fields max_memusage = std.u64.MAX, single_stream = false, and ignore_check = false; existing struct literals keep compiling (update exhaustive patterns without ..)", origin: .Blood }
         .Note { symbol: "yaml.Doc.parse", message: "now takes (input: [u8], options: Options = Options {}) -> Doc fails { Error } (str auto-borrows to [u8], so existing 1-arg calls keep compiling; fn-value references, including renamed aliases, must match the new signature; pass Options { documents: .Stream } for multi-document input)", origin: .Blood }
         .Note { symbol: "yaml.Doc.parse_all", message: "removed; call yaml.Doc.parse(input, yaml.Options { documents: .Stream })", origin: .Blood }
         .Note { symbol: "yaml.Doc.parse_all_bytes", message: "removed; call yaml.Doc.parse(input, yaml.Options { documents: .Stream })", origin: .Blood }
