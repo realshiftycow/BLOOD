@@ -151,7 +151,8 @@ priv fn surface_pat_braced(t: blood.Surface, pat: blood.SurfacePatId) -> bool {
             blood.SurfacePatKind.QuoteVariant { .. } => return true
             blood.SurfacePatKind.Or { alts } => for a in alts { stack.push(a.index()) }
             blood.SurfacePatKind.Wildcard | blood.SurfacePatKind.Name { .. } | blood.SurfacePatKind.Lit { .. }
-            | blood.SurfacePatKind.Tuple { .. } | blood.SurfacePatKind.Splice { .. } => ()
+            | blood.SurfacePatKind.Tuple { .. } | blood.SurfacePatKind.Splice { .. }
+            | blood.SurfacePatKind.Typed { .. } => ()
         }
     }
     false
