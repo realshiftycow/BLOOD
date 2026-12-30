@@ -43,6 +43,7 @@ switch ($Mode) {
       throw 'GITHUB_ENV is required for -Mode resolve.'
     }
     "BLOOD_SEED_TAG=$($pinned.Tag)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+    "BLOOD_SEED_VERSION=$($pinned.Version)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
     "BLOOD_SEED_SHA256=$($pinned.Sha256)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
     Write-Host "Pinned seed tag: $($pinned.Tag) (windows-x86_64 sha256: $($pinned.Sha256))"
   }

@@ -2,8 +2,12 @@ name: Benchmark receipts
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
-      - "apps/bdev/**"
+      - "apps/bdev/bench/**"
+      - "apps/bdev/main.blood"
+      - "apps/bdev/main/env.blood"
+      - "apps/bdev/package.blood"
       - "pkg/binfmt/package.blood"
       - "pkg/tar/**"
       - "pkg/verify/package.blood"
@@ -15,7 +19,10 @@ on:
   push:
     branches: [dev]
     paths:
-      - "apps/bdev/**"
+      - "apps/bdev/bench/**"
+      - "apps/bdev/main.blood"
+      - "apps/bdev/main/env.blood"
+      - "apps/bdev/package.blood"
       - "pkg/binfmt/package.blood"
       - "pkg/tar/**"
       - "pkg/verify/package.blood"
@@ -39,6 +46,7 @@ jobs:
     # token seed.sh uses (no repo gate, matching bconform.yml). The blood-dev steps run
     # on private repositories and `anomalyco/blood`, skipping standalone external forks that do not
     # host pinned seed releases.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

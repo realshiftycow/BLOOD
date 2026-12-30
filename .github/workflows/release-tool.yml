@@ -21,6 +21,7 @@ name: Release a tool
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - apps/bawk2/**
       - apps/bcsv/**
@@ -99,7 +100,9 @@ env:
 
 jobs:
   plan:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       tools: ${{ steps.plan.outputs.tools }}
       windows: ${{ steps.plan.outputs.windows }}
@@ -213,6 +216,7 @@ jobs:
       )
     needs: [plan, linux, macos, windows]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment: release
     concurrency: release-${{ inputs.tool }}-${{ inputs.channel }}
     permissions:
@@ -239,6 +243,7 @@ jobs:
     needs: [plan, publish]
     if: "!failure() && !cancelled() && needs.publish.result == 'success' && inputs.channel == 'stable'"
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     # Pinned to a Docker Hub manifest digest; refresh with the latest archlinux:base-devel digest when needed.
     container: archlinux:base-devel@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36
     env:
@@ -273,6 +278,7 @@ jobs:
     needs: [plan, publish]
     if: "!failure() && !cancelled() && needs.publish.result == 'success' && inputs.channel == 'stable'"
     runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 20
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -307,6 +313,7 @@ jobs:
     # A skipped windows job (bpm has no Windows target) must not skip the stable pushes.
     if: "!failure() && !cancelled() && needs.aur-stage.result == 'success' && needs.homebrew-stage.result == 'success'"
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     # Every tool pushes the same tap; one push at a time.
     concurrency:
       group: homebrew-tap

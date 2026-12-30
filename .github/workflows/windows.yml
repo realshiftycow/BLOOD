@@ -4,6 +4,7 @@ on:
   # Triggers on the installer, seed manifest, and Windows platform layer.
   # Requires the pinned windows-x86_64 seed in .github/release/seed.json.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [dev]
     paths:
       - "tools/install/*.ps1"
@@ -105,7 +106,7 @@ jobs:
   # ---------------------------------------------------------------------------
   windows-scope:
     name: Windows PR scope
-    if: inputs.release_sha == '' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+    if: inputs.release_sha == '' && ((github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -363,7 +364,7 @@ jobs:
           $b1Bdev = Join-Path $b1Dir "bdev.exe"
 
           # Build an optimized B1 compiler (same as cold-bootstrap-windows) so downstream B1
-          # check/lint/test/verify steps do not run an unoptimized compiler on 2-vCPU windows-2025.
+          # check/lint/test/verify steps do not run an unoptimized compiler on windows-2025.
           & $env:B0_BLOOD build blood.drive.main -o $b1Blood
           if ($LASTEXITCODE -ne 0) { throw "B0 build blood.drive.main failed ($LASTEXITCODE)" }
           & $env:B0_BLOOD build --dev bdev.main -o $b1Bdev
@@ -375,11 +376,20 @@ jobs:
           $verOut = & $b1Blood --version
           if ($LASTEXITCODE -ne 0) { throw "B1 --version failed ($LASTEXITCODE)" }
           Write-Host "B1 version: $verOut"
+          $verLine = [string]($verOut | Select-Object -First 1)
+          if ([string]::IsNullOrWhiteSpace($env:BLOOD_VERSION) -or -not $verLine.StartsWith("blood $($env:BLOOD_VERSION) ")) {
+            throw "B1 --version mismatch: expected prefix 'blood $($env:BLOOD_VERSION) ', got '$verLine'."
+          }
 
-          # Verify PE FileVersionInfo resource metadata matches BLOOD_VERSION SSOT
+          # B0 stamps its own compiled-in BLOOD_VERSION_QUAD (win_res.blood) into B1's PE
+          # VS_VERSION_INFO resource, so compare B1 against the pinned B0 seed version (which
+          # trails BLOOD_VERSION between a version bump and the follow-up seed.json bump).
+          if ([string]::IsNullOrWhiteSpace($env:BLOOD_SEED_VERSION)) {
+            throw "Missing BLOOD_SEED_VERSION from seed-windows.ps1 -Mode resolve."
+          }
           $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($b1Blood)
           Write-Host "FileVersionInfo: ProductName='$($fvi.ProductName)' FileVersion='$($fvi.FileVersion)' ProductVersion='$($fvi.ProductVersion)'"
-          $wantPeVer = "$($env:BLOOD_VERSION).0"
+          $wantPeVer = "$($env:BLOOD_SEED_VERSION).0"
           if ($fvi.ProductName -ne "Blood" -or $fvi.FileVersion -ne $wantPeVer -or $fvi.ProductVersion -ne $wantPeVer) {
             throw "B1 blood.exe PE FileVersionInfo mismatch: expected ProductName='Blood' FileVersion/ProductVersion='$wantPeVer', got ProductName='$($fvi.ProductName)' FileVersion='$($fvi.FileVersion)' ProductVersion='$($fvi.ProductVersion)'."
           }
