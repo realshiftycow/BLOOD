@@ -290,6 +290,29 @@ pub fn is_interior_mut_origin(origin: NominalOrigin) -> bool {
         || origin == STD_SYNC_ATOMIC_ORIGIN || origin == STD_RT_ATOMIC_CELL_ORIGIN
 }
 
+/// `blood.origin.v1` origins for `std.ffi.{Ptr,MutPtr,CFn}` (pinned in `foreign_tests.blood`,
+/// `foreign_corpus_tests.blood`, and `sig_crossing_tests.blood`).
+pub const STD_FFI_PTR_ORIGIN: NominalOrigin = NominalOrigin {
+    a: 0xd4407d4806cd7385,
+    b: 0x95b8d33e5357650c,
+}
+pub const STD_FFI_MUT_PTR_ORIGIN: NominalOrigin = NominalOrigin {
+    a: 0x4d60fb354f808fd4,
+    b: 0x65c00ee85856818d,
+}
+pub const STD_FFI_CFN_ORIGIN: NominalOrigin = NominalOrigin {
+    a: 0xd23b024e16d6fc4d,
+    b: 0xc331a5f96364ac7a,
+}
+
+/// Whether `origin` names one of the three typed C pointer handles (`std.ffi.Ptr`,
+/// `std.ffi.MutPtr`, or `std.ffi.CFn`).
+pub fn is_foreign_ptr_origin(origin: NominalOrigin) -> bool {
+    origin == STD_FFI_PTR_ORIGIN
+        || origin == STD_FFI_MUT_PTR_ORIGIN
+        || origin == STD_FFI_CFN_ORIGIN
+}
+
 /// Sealed process handles: an arena C string's address, a thread's perf counter fd, and the
 /// Objective-C class, SEL, pool token, block and +1 owned pointers. Minted from their declared
 /// names like the rest and pinned, so no value carrying one crosses a task boundary.

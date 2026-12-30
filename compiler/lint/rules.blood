@@ -583,7 +583,7 @@ priv fn check_bool_param_flag_fn(subject: LintSubject, func: blood.DefFn, mut ou
 /// `std.ffi.MutPtr`, `std.ffi.CFn`, or `std.ffi.Ctx`).
 @inline
 priv fn is_ffi_handle_origin(origin: blood.NominalOrigin) -> bool {
-    blood.check.is_foreign_ptr_origin(origin) || origin == blood.STD_FFI_CTX_ORIGIN
+    blood.is_foreign_ptr_origin(origin) || origin == blood.STD_FFI_CTX_ORIGIN
 }
 
 /// Key for one compound `TyNode` inside `home`'s `blood.Types` table (`std.u32.MAX` for the root
