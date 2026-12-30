@@ -1,0 +1,492 @@
+/// Cross-backend slot mapping from a canonical PipelineLayout: Vulkan descriptor sets, Metal
+/// argument tables, WebGPU bind groups, and D3D12 root-signature registers. Every mapping is a
+/// pure function of the sorted pipeline layout, so backends see identical ordering across runs.
+namespace shader_reflect
+
+// Vulkan VkDescriptorType values (vulkan_core.h).
+priv const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0u32
+priv const VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: u32 = 1u32
+priv const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2u32
+priv const VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: u32 = 3u32
+priv const VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: u32 = 4u32
+priv const VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: u32 = 5u32
+priv const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6u32
+priv const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7u32
+priv const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: u32 = 8u32
+priv const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: u32 = 9u32
+priv const VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: u32 = 10u32
+
+@derive(Copy, Eq, Show)
+pub struct VulkanSlot {
+    pub set: u32 = 0u32
+    pub binding: u32 = 0u32
+    pub descriptor_type: u32 = 0u32
+    pub descriptor_count: u32 = 1u32
+}
+
+pub fn descriptor_type_of(kind: BindingKind, has_dynamic_offset: bool) -> u32 {
+    match kind {
+        .UniformBuffer => if has_dynamic_offset { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC } else { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER }
+        .StorageBufferRo | .StorageBufferRw | .AtomicBufferU32 | .AtomicBufferI32 => if has_dynamic_offset { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC } else { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER }
+        .SampledTexture1D | .SampledTexture2D | .SampledTexture3D | .SampledTexture2DArray | .SampledTextureCube | .DepthTexture2D | .DepthTexture2DArray => VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+        .StorageTexture2D | .StorageTexture3D | .StorageTexture2DArray => VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+        .Sampler | .ComparisonSampler => VK_DESCRIPTOR_TYPE_SAMPLER
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetalSlotKind { Buffer, Texture, Sampler }
+
+pub fn MetalSlotKind.code(kind: MetalSlotKind) -> u32 {
+    match kind {
+        .Buffer => 0u32
+        .Texture => 1u32
+        .Sampler => 2u32
+    }
+}
+
+@derive(Copy, Eq)
+pub struct MetalSlot {
+    pub stage: StageMask = StageMask { bits: 0u32 }
+    pub kind: MetalSlotKind = .Buffer
+    pub index: u32 = 0u32
+    pub array_count: u32 = 1u32
+}
+
+/// Metal table bases and device limits. `reserved_vertex_buffers` leaves that many low buffer
+/// indices for vertex-attribute streams whenever a vertex-stage buffer binding exists.
+@derive(Copy, Eq, Show)
+pub struct MetalLimits {
+    pub buffer_base: u32 = 0u32
+    pub texture_base: u32 = 0u32
+    pub sampler_base: u32 = 0u32
+    pub reserved_vertex_buffers: u32 = 0u32
+    pub max_buffers: u32 = 31u32
+    pub max_textures: u32 = 128u32
+    pub max_samplers: u32 = 16u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct WebGpuSlot {
+    pub group: u32 = 0u32
+    pub binding: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum D3d12RegisterKind { Cbv, Srv, Uav, Sampler }
+
+/// One D3D12 shader-visible slot: register kind, register index, and register space.
+@derive(Copy, Eq, Show)
+pub struct D3d12Slot {
+    pub kind: D3d12RegisterKind = .Cbv
+    pub register: u32 = 0u32
+    pub space: u32 = 0u32
+}
+
+/// D3D12 per-space register limits and maximum supported register space count.
+@derive(Copy, Eq, Show)
+pub struct D3d12Limits {
+    pub max_cbv_per_space: u32 = 14u32
+    pub max_srv_per_space: u32 = 128u32
+    pub max_uav_per_space: u32 = 64u32
+    pub max_samplers_per_space: u32 = 16u32
+    pub max_spaces: u32 = 8u32
+}
+
+@derive(Eq)
+pub struct MappedBinding {
+    pub group: u32
+    pub binding: u32
+    pub name: str
+    pub kind: BindingKind
+    pub stages: StageMask
+    pub vulkan: VulkanSlot
+    pub metal: MetalSlot
+    pub webgpu: WebGpuSlot
+    pub d3d12: D3d12Slot
+    pub array_count: u32 = 1u32
+}
+
+pub struct SlotMapping {
+    pub bindings: Vec<MappedBinding>
+}
+
+@derive(Copy, Eq)
+pub enum MetalError {
+    BufferLimitExceeded { base: u32, count: u32, max: u32 }
+    TextureLimitExceeded { base: u32, count: u32, max: u32 }
+    SamplerLimitExceeded { base: u32, count: u32, max: u32 }
+}
+
+@derive(Eq)
+pub enum MapError {
+    DuplicateCoordinate { group: u32, binding: u32 }
+    VulkanCollision { set: u32, binding: u32 }
+    MetalCollision { kind: MetalSlotKind, index: u32 }
+    WebGpuCollision { group: u32, binding: u32 }
+    DuplicateD3d12Slot { kind: D3d12RegisterKind, register: u32, space: u32 }
+    D3d12LimitExceeded { kind: D3d12RegisterKind, space: u32, register: u32, count: u32, max: u32 }
+    D3d12SpaceLimitExceeded { space: u32, max: u32 }
+    UnsortedMapping
+    InvalidSlot { group: u32, binding: u32 }
+    InvalidArrayCount { group: u32, binding: u32 }
+    MetalIndexOutOfRange { kind: MetalSlotKind, index: u32, max: u32 }
+    DuplicateName { name: str }
+}
+
+pub fn metal_slot_kind_of(kind: BindingKind) -> MetalSlotKind {
+    match kind {
+        .UniformBuffer | .StorageBufferRo | .StorageBufferRw | .AtomicBufferU32 | .AtomicBufferI32 => .Buffer
+        .SampledTexture1D | .SampledTexture2D | .SampledTexture3D | .SampledTexture2DArray | .SampledTextureCube | .DepthTexture2D | .DepthTexture2DArray | .StorageTexture2D | .StorageTexture3D | .StorageTexture2DArray => .Texture
+        .Sampler | .ComparisonSampler => .Sampler
+    }
+}
+
+pub fn d3d12_register_kind_of(kind: BindingKind) -> D3d12RegisterKind {
+    match kind {
+        .UniformBuffer => .Cbv
+        .StorageBufferRo | .SampledTexture1D | .SampledTexture2D | .SampledTexture3D | .SampledTexture2DArray | .SampledTextureCube | .DepthTexture2D | .DepthTexture2DArray => .Srv
+        .StorageBufferRw | .AtomicBufferU32 | .AtomicBufferI32 | .StorageTexture2D | .StorageTexture3D | .StorageTexture2DArray => .Uav
+        .Sampler | .ComparisonSampler => .Sampler
+    }
+}
+
+priv fn d3d12_max_per_space(kind: D3d12RegisterKind, limits: D3d12Limits) -> u32 {
+    match kind {
+        .Cbv => limits.max_cbv_per_space
+        .Srv => limits.max_srv_per_space
+        .Uav => limits.max_uav_per_space
+        .Sampler => limits.max_samplers_per_space
+    }
+}
+
+priv fn check_metal_limit(kind: MetalSlotKind, base: u32, count: u64, limits: MetalLimits) -> () fails { MetalError } {
+    if count == 0u64 { return }
+    let reported: u32 = if count > 4294967295u64 { 4294967295u32 } else { count.to_u32() }
+    match kind {
+        .Buffer => {
+            if base > limits.max_buffers || count > (limits.max_buffers - base).to_u64() {
+                fail MetalError.BufferLimitExceeded { base, count: reported, max: limits.max_buffers }
+            }
+        }
+        .Texture => {
+            if base > limits.max_textures || count > (limits.max_textures - base).to_u64() {
+                fail MetalError.TextureLimitExceeded { base, count: reported, max: limits.max_textures }
+            }
+        }
+        .Sampler => {
+            if base > limits.max_samplers || count > (limits.max_samplers - base).to_u64() {
+                fail MetalError.SamplerLimitExceeded { base, count: reported, max: limits.max_samplers }
+            }
+        }
+    }
+}
+
+priv struct PendingBinding {
+    priv group: u32
+    priv binding: u32
+    priv name: str
+    priv kind: BindingKind
+    priv stages: StageMask
+    priv has_dynamic_offset: bool
+    priv array_count: u32 = 1u32
+}
+
+pub fn map_pipeline_layout(layout: PipelineLayout, limits: MetalLimits) -> SlotMapping fails { MetalError, MapError } {
+    map_pipeline_layout_with_d3d12(layout, limits, D3d12Limits {})?
+}
+
+pub fn map_pipeline_layout_with_d3d12(layout: PipelineLayout, metal_limits: MetalLimits, d3d12_limits: D3d12Limits) -> SlotMapping fails { MetalError, MapError } {
+    if metal_limits.reserved_vertex_buffers > metal_limits.max_buffers {
+        fail MetalError.BufferLimitExceeded { base: metal_limits.reserved_vertex_buffers, count: 0u32, max: metal_limits.max_buffers }
+    }
+    let pending: Vec<PendingBinding> = []
+    for g in layout.groups {
+        for e in g.entries {
+            if e.array_count == 0u32 || (e.has_dynamic_offset && e.array_count > 1u32) {
+                fail MapError.InvalidArrayCount { group: e.group, binding: e.binding }
+            }
+            pending.push(PendingBinding {
+                group: e.group,
+                binding: e.binding,
+                name: e.name.clone(),
+                kind: e.kind,
+                stages: e.stages,
+                has_dynamic_offset: e.has_dynamic_offset,
+                array_count: e.array_count,
+            })
+        }
+    }
+    pending.sort_by(|a, b| {
+        if a.group < b.group { .Less }
+        else if a.group > b.group { .Greater }
+        else if a.binding < b.binding { .Less }
+        else if a.binding > b.binding { .Greater }
+        else { .Equal }
+    })
+    let buffer_count = 0u64
+    let texture_count = 0u64
+    let sampler_count = 0u64
+    let has_vertex_buffer = false
+    for p in pending {
+        let mk = metal_slot_kind_of(p.kind)
+        let n = p.array_count.to_u64()
+        if mk is .Buffer {
+            buffer_count += n
+            if p.stages.contains(StageMask.vertex()) { has_vertex_buffer = true }
+        } else if mk is .Texture {
+            texture_count += n
+        } else {
+            sampler_count += n
+        }
+    }
+    let buffer_start = metal_limits.buffer_base
+    if has_vertex_buffer && metal_limits.reserved_vertex_buffers > buffer_start {
+        buffer_start = metal_limits.reserved_vertex_buffers
+    }
+    check_metal_limit(.Buffer, buffer_start, buffer_count, metal_limits)?
+    check_metal_limit(.Texture, metal_limits.texture_base, texture_count, metal_limits)?
+    check_metal_limit(.Sampler, metal_limits.sampler_base, sampler_count, metal_limits)?
+    let buffer_next = buffer_start.to_u64()
+    let texture_next = metal_limits.texture_base.to_u64()
+    let sampler_next = metal_limits.sampler_base.to_u64()
+    let current_space = 0u32
+    let has_space = false
+    let next_cbv = 0u64
+    let next_srv = 0u64
+    let next_uav = 0u64
+    let next_sampler = 0u64
+    let out: Vec<MappedBinding> = Vec.with_capacity<MappedBinding>(pending.len())
+    for p in pending {
+        let mk = metal_slot_kind_of(p.kind)
+        let n = p.array_count.to_u64()
+        let index = if mk is .Buffer {
+            if buffer_next > 4294967295u64 || buffer_next > 18446744073709551615u64 - n {
+                fail MetalError.BufferLimitExceeded { base: buffer_start, count: p.array_count, max: metal_limits.max_buffers }
+            }
+            let idx = buffer_next.to_u32()
+            buffer_next += n
+            idx
+        } else if mk is .Texture {
+            if texture_next > 4294967295u64 || texture_next > 18446744073709551615u64 - n {
+                fail MetalError.TextureLimitExceeded { base: metal_limits.texture_base, count: p.array_count, max: metal_limits.max_textures }
+            }
+            let idx = texture_next.to_u32()
+            texture_next += n
+            idx
+        } else {
+            if sampler_next > 4294967295u64 || sampler_next > 18446744073709551615u64 - n {
+                fail MetalError.SamplerLimitExceeded { base: metal_limits.sampler_base, count: p.array_count, max: metal_limits.max_samplers }
+            }
+            let idx = sampler_next.to_u32()
+            sampler_next += n
+            idx
+        }
+        let space = p.group
+        if space >= d3d12_limits.max_spaces {
+            fail MapError.D3d12SpaceLimitExceeded { space, max: d3d12_limits.max_spaces }
+        }
+        if !has_space || space != current_space {
+            current_space = space
+            has_space = true
+            next_cbv = 0u64
+            next_srv = 0u64
+            next_uav = 0u64
+            next_sampler = 0u64
+        }
+        let dk = d3d12_register_kind_of(p.kind)
+        let next = match dk {
+            .Cbv => next_cbv
+            .Srv => next_srv
+            .Uav => next_uav
+            .Sampler => next_sampler
+        }
+        let max = d3d12_max_per_space(dk, d3d12_limits)
+        let max64 = max.to_u64()
+        if next > max64 || n > max64 - next {
+            let reg = if next > 4294967295u64 { 4294967295u32 } else { next.to_u32() }
+            fail MapError.D3d12LimitExceeded { kind: dk, space, register: reg, count: p.array_count, max }
+        }
+        let register = next.to_u32()
+        let after = next + n
+        if dk is .Cbv { next_cbv = after }
+        else if dk is .Srv { next_srv = after }
+        else if dk is .Uav { next_uav = after }
+        else { next_sampler = after }
+        out.push(MappedBinding {
+            group: p.group,
+            binding: p.binding,
+            name: p.name.clone(),
+            kind: p.kind,
+            stages: p.stages,
+            vulkan: VulkanSlot {
+                set: p.group,
+                binding: p.binding,
+                descriptor_type: descriptor_type_of(p.kind, p.has_dynamic_offset),
+                descriptor_count: p.array_count,
+            },
+            metal: MetalSlot { stage: p.stages, kind: mk, index, array_count: p.array_count },
+            webgpu: WebGpuSlot { group: p.group, binding: p.binding },
+            d3d12: D3d12Slot { kind: dk, register, space },
+            array_count: p.array_count,
+        })
+    }
+    SlotMapping { bindings: move out }
+}
+
+pub fn verify_mapping(m: SlotMapping) -> () fails { MapError } {
+    for i in 0..m.bindings.len() {
+        let a = m.bindings[i]
+        if a.vulkan.set != a.group || a.vulkan.binding != a.binding {
+            fail MapError.InvalidSlot { group: a.group, binding: a.binding }
+        }
+        if a.vulkan.descriptor_type != descriptor_type_of(a.kind, false)
+            && a.vulkan.descriptor_type != descriptor_type_of(a.kind, true) {
+            fail MapError.InvalidSlot { group: a.group, binding: a.binding }
+        }
+        if a.webgpu.group != a.group || a.webgpu.binding != a.binding {
+            fail MapError.InvalidSlot { group: a.group, binding: a.binding }
+        }
+        if a.d3d12.space != a.group || a.d3d12.kind != d3d12_register_kind_of(a.kind) {
+            fail MapError.InvalidSlot { group: a.group, binding: a.binding }
+        }
+        if a.stages.is_empty() || (a.stages.bits | STAGE_ALL_BIT) != STAGE_ALL_BIT {
+            fail MapError.InvalidSlot { group: a.group, binding: a.binding }
+        }
+        if a.array_count == 0u32 || a.vulkan.descriptor_count != a.array_count || a.metal.array_count != a.array_count {
+            fail MapError.InvalidArrayCount { group: a.group, binding: a.binding }
+        }
+        if (a.vulkan.descriptor_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || a.vulkan.descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) && a.vulkan.descriptor_count != 1u32 {
+            fail MapError.InvalidArrayCount { group: a.group, binding: a.binding }
+        }
+        if a.metal.kind != metal_slot_kind_of(a.kind) || a.metal.stage != a.stages {
+            fail MapError.InvalidSlot { group: a.group, binding: a.binding }
+        }
+        let max_index = match a.metal.kind {
+            .Buffer => 30u32
+            .Texture => 127u32
+            .Sampler => 15u32
+        }
+        if a.metal.index > max_index {
+            fail MapError.MetalIndexOutOfRange { kind: a.metal.kind, index: a.metal.index, max: max_index }
+        }
+        if a.metal.array_count.to_u64() > (max_index + 1u32 - a.metal.index).to_u64() {
+            fail MapError.MetalIndexOutOfRange { kind: a.metal.kind, index: a.metal.index, max: max_index }
+        }
+        if i > 0u64 {
+            let p = m.bindings[i - 1u64]
+            if p.group > a.group || (p.group == a.group && p.binding >= a.binding) {
+                if p.group == a.group && p.binding == a.binding {
+                    fail MapError.DuplicateCoordinate { group: a.group, binding: a.binding }
+                }
+                fail MapError.UnsortedMapping
+            }
+        }
+        for j in (i + 1u64)..m.bindings.len() {
+            let b = m.bindings[j]
+            if a.group == b.group && a.binding == b.binding {
+                fail MapError.DuplicateCoordinate { group: a.group, binding: a.binding }
+            }
+            if a.name != "" && a.name == b.name {
+                fail MapError.DuplicateName { name: a.name.clone() }
+            }
+            if a.vulkan.set == b.vulkan.set && a.vulkan.binding == b.vulkan.binding {
+                fail MapError.VulkanCollision { set: a.vulkan.set, binding: a.vulkan.binding }
+            }
+            if a.webgpu.group == b.webgpu.group && a.webgpu.binding == b.webgpu.binding {
+                fail MapError.WebGpuCollision { group: a.webgpu.group, binding: a.webgpu.binding }
+            }
+            if a.metal.kind == b.metal.kind {
+                let a_start = a.metal.index.to_u64()
+                let a_end = a_start + a.metal.array_count.to_u64()
+                let b_start = b.metal.index.to_u64()
+                let b_end = b_start + b.metal.array_count.to_u64()
+                if a_start < b_end && b_start < a_end {
+                    let idx = if a.metal.index > b.metal.index { a.metal.index } else { b.metal.index }
+                    fail MapError.MetalCollision { kind: a.metal.kind, index: idx }
+                }
+            }
+            if a.d3d12.space == b.d3d12.space && a.d3d12.kind == b.d3d12.kind {
+                let a_start = a.d3d12.register.to_u64()
+                let a_end = a_start + a.array_count.to_u64()
+                let b_start = b.d3d12.register.to_u64()
+                let b_end = b_start + b.array_count.to_u64()
+                if a_start < b_end && b_start < a_end {
+                    let reg = if a.d3d12.register > b.d3d12.register { a.d3d12.register } else { b.d3d12.register }
+                    fail MapError.DuplicateD3d12Slot { kind: a.d3d12.kind, register: reg, space: a.d3d12.space }
+                }
+            }
+        }
+    }
+}
+
+pub fn find_vulkan(m: SlotMapping, group: u32, binding: u32) -> Option<VulkanSlot> {
+    for b in m.bindings {
+        if b.group == group && b.binding == binding {
+            return .Some(VulkanSlot {
+                set: b.vulkan.set,
+                binding: b.vulkan.binding,
+                descriptor_type: b.vulkan.descriptor_type,
+                descriptor_count: b.vulkan.descriptor_count,
+            })
+        }
+    }
+    .None
+}
+
+pub fn find_metal(m: SlotMapping, group: u32, binding: u32) -> Option<MetalSlot> {
+    for b in m.bindings {
+        if b.group == group && b.binding == binding {
+            return .Some(MetalSlot {
+                stage: b.metal.stage,
+                kind: b.metal.kind,
+                index: b.metal.index,
+                array_count: b.metal.array_count,
+            })
+        }
+    }
+    .None
+}
+
+pub fn find_webgpu(m: SlotMapping, group: u32, binding: u32) -> Option<WebGpuSlot> {
+    for b in m.bindings {
+        if b.group == group && b.binding == binding {
+            return .Some(WebGpuSlot { group: b.webgpu.group, binding: b.webgpu.binding })
+        }
+    }
+    .None
+}
+
+pub fn find_d3d12(m: SlotMapping, group: u32, binding: u32) -> Option<D3d12Slot> {
+    for b in m.bindings {
+        if b.group == group && b.binding == binding {
+            return .Some(D3d12Slot {
+                kind: b.d3d12.kind,
+                register: b.d3d12.register,
+                space: b.d3d12.space,
+            })
+        }
+    }
+    .None
+}
+
+pub fn find_by_name(m: SlotMapping, name: str) -> Option<MappedBinding> {
+    if name == "" { return .None }
+    for b in m.bindings {
+        if b.name == name {
+            return .Some(MappedBinding {
+                group: b.group,
+                binding: b.binding,
+                name: b.name.clone(),
+                kind: b.kind,
+                stages: b.stages,
+                vulkan: b.vulkan,
+                metal: b.metal,
+                webgpu: b.webgpu,
+                d3d12: b.d3d12,
+                array_count: b.array_count,
+            })
+        }
+    }
+    .None
+}

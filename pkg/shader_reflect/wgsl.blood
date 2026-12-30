@@ -1,0 +1,122 @@
+/// WGSL declaration reflection uses the shared source scanner. Recognizes literal
+/// group/binding attributes in either order and explicit resource types.
+namespace shader_reflect
+
+priv fn wgsl_kind(ty: str) -> BindingKind fails { ManifestError } {
+    match ty {
+        "sampler" => .Sampler
+        "sampler_comparison" => .ComparisonSampler
+        "texture_1d" => .SampledTexture1D
+        "texture_2d" => .SampledTexture2D
+        "texture_2d_array" => .SampledTexture2DArray
+        "texture_3d" => .SampledTexture3D
+        "texture_cube" => .SampledTextureCube
+        "texture_depth_2d" => .DepthTexture2D
+        "texture_depth_2d_array" => .DepthTexture2DArray
+        "texture_storage_2d" => .StorageTexture2D
+        "texture_storage_2d_array" => .StorageTexture2DArray
+        "texture_storage_3d" => .StorageTexture3D
+        _ => fail .UnsupportedBinding
+    }
+}
+
+priv fn wgsl_token(bytes: [u8], mut pos: u64) -> str fails { ManifestError } {
+    let .Some(t) = source_next_token(bytes, mut pos, true) else { fail .InvalidDeclaration }
+    if bytes[t.start] >= 48u8 && bytes[t.start] <= 57u8 {
+        while pos < bytes.len() && bytes[pos] >= 48u8 && bytes[pos] <= 57u8 { pos += 1u64 }
+    }
+    std.text.from_utf8_slice(bytes[t.start..pos]) ?? ""
+}
+
+priv fn wgsl_coordinate(bytes: [u8], mut pos: u64) -> u32 fails { ManifestError } {
+    if wgsl_token(bytes, mut pos)? != "(" { fail .InvalidDeclaration }
+    let n = std.num.parse_u32(wgsl_token(bytes, mut pos)?) ?? std.u32.MAX
+    if n == std.u32.MAX { fail .InvalidCoordinate }
+    let end = wgsl_token(bytes, mut pos)?
+    if end == "u" || end == "i" { end = wgsl_token(bytes, mut pos)? }
+    if end != ")" { fail .InvalidDeclaration }
+    n
+}
+
+priv fn wgsl_resource(bytes: [u8], mut pos: u64) -> (str, BindingKind) fails { ManifestError } {
+    let name = wgsl_token(bytes, mut pos)?
+    let buffer: Option<BindingKind> = .None
+    if name == "<" {
+        let space = wgsl_token(bytes, mut pos)?
+        let end = wgsl_token(bytes, mut pos)?
+        if space == "uniform" { buffer = .Some(.UniformBuffer) }
+        else if space == "storage" {
+            buffer = .Some(.StorageBufferRo)
+            if end == "," {
+                let access = wgsl_token(bytes, mut pos)?
+                if access == "read_write" { buffer = .Some(.StorageBufferRw) }
+                else if access != "read" { fail .InvalidDeclaration }
+                end = wgsl_token(bytes, mut pos)?
+            }
+        } else { fail .UnsupportedBinding }
+        if end != ">" { fail .InvalidDeclaration }
+        name = wgsl_token(bytes, mut pos)?
+    }
+    if wgsl_token(bytes, mut pos)? != ":" { fail .InvalidDeclaration }
+    let ty = wgsl_token(bytes, mut pos)?
+    if buffer is .Some(k) { return (move name, k) }
+    (move name, wgsl_kind(ty)?)
+}
+
+priv fn wgsl_storage(mut b: ManifestBinding, bytes: [u8], mut pos: u64) fails { ManifestError } {
+    if wgsl_token(bytes, mut pos)? != "<" { fail .InvalidDeclaration }
+    b.format = .Some(match wgsl_token(bytes, mut pos)? {
+        "rgba8unorm" => .Rgba8Unorm
+        "bgra8unorm" => .Bgra8Unorm
+        "rgba16float" => .Rgba16Float
+        "rgba16uint" => .Rgba16Uint
+        "rgba32float" => .Rgba32Float
+        "rgba32uint" => .Rgba32Uint
+        "rg32float" => .Rg32Float
+        "rg32uint" => .Rg32Uint
+        "r32float" => .R32Float
+        "r32uint" => .R32Uint
+        "r32sint" => .R32Sint
+        _ => fail .UnsupportedBinding
+    })
+    if wgsl_token(bytes, mut pos)? != "," { fail .InvalidDeclaration }
+    b.access = .Some(match wgsl_token(bytes, mut pos)? {
+        "read" => .ReadOnly
+        "write" => .WriteOnly
+        "read_write" => .ReadWrite
+        _ => fail .InvalidDeclaration
+    })
+    if wgsl_token(bytes, mut pos)? != ">" { fail .InvalidDeclaration }
+}
+
+priv fn wgsl_manifest(bytes: [u8], stages: StageMask, workgroup_size: [u32; 3]) -> BindingManifest fails { ManifestError } {
+    let bindings: Vec<ManifestBinding> = []
+    let group: Option<u32> = .None
+    let binding: Option<u32> = .None
+    let pos = 0u64
+    while pos < bytes.len() {
+        let .Some(t) = source_next_token(bytes, mut pos, true) else { break }
+        if tok_is(bytes, t, "@") {
+            let attr = wgsl_token(bytes, mut pos)?
+            if attr == "group" {
+                if group.is_some() { fail .InvalidDeclaration }
+                group = .Some(wgsl_coordinate(bytes, mut pos)?)
+            } else if attr == "binding" {
+                if binding.is_some() { fail .InvalidDeclaration }
+                binding = .Some(wgsl_coordinate(bytes, mut pos)?)
+            }
+        } else if group.is_some() || binding.is_some() {
+            if !tok_is(bytes, t, "var") { fail .InvalidDeclaration }
+            let .Some(g) = group else { fail .InvalidDeclaration }
+            let .Some(b) = binding else { fail .InvalidDeclaration }
+            let (name, kind) = wgsl_resource(bytes, mut pos)?
+            let resource = ManifestBinding { name: move name, kind, group: g, binding: b, stages }
+            if kind.is_storage_texture() { wgsl_storage(mut resource, bytes, mut pos)? }
+            bindings.push(move resource)
+            group = .None
+            binding = .None
+        }
+    }
+    if group.is_some() || binding.is_some() { fail .InvalidDeclaration }
+    BindingManifest { bindings: move bindings, workgroup_size: WorkgroupSize.from_array(workgroup_size) }.resolve()?
+}

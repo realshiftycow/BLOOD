@@ -1,0 +1,6 @@
+/// `shader_reflect`: pure-Blood shader layout reflection, slot mapping, module validation, and variant caching.
+Package {
+    name: "shader_reflect"
+    caps: []
+    deps: [Dep { name: "gpu" }]
+}

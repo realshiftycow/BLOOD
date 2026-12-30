@@ -1,0 +1,241 @@
+/// Frontend-neutral logical bindings and stage-specific Metal argument indices.
+namespace shader_reflect
+
+@derive(Eq, std.Json)
+pub struct ManifestBinding {
+    pub name: str
+    pub kind: BindingKind
+    pub group: u32
+    pub binding: u32
+    pub metal_slot: Option<u32> = .None
+    pub stages: StageMask
+    pub access: Option<gpu.StorageAccess> = .None
+    pub stride: u32 = 0u32
+    pub format: Option<gpu.TextureFormat> = .None
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct WorkgroupSize {
+    pub x: u32 = 1u32
+    pub y: u32 = 1u32
+    pub z: u32 = 1u32
+}
+
+pub fn WorkgroupSize.from_array(size: [u32; 3]) -> WorkgroupSize {
+    WorkgroupSize { x: size[0], y: size[1], z: size[2] }
+}
+
+@derive(Eq, std.Json)
+pub struct BindingManifest {
+    pub bindings: Vec<ManifestBinding>
+    pub workgroup_size: WorkgroupSize = WorkgroupSize {}
+    pub shared_bytes: u32 = 0u32
+    pub uses_subgroups: bool = false
+    pub precise: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ManifestError {
+    InvalidJson
+    InvalidMetadata
+    InvalidName
+    InvalidStages
+    InvalidCoordinate
+    DuplicateCoordinate
+    InvalidMetalSlot
+    DuplicateMetalSlot
+    UnsupportedBinding
+    UnsupportedModule
+    InvalidDeclaration
+}
+
+/// Texture shape is encoded once, by kind. Array layers are distinct from 3D slices.
+pub fn ManifestBinding.dimension(b: ManifestBinding) -> Option<gpu.TextureDimension> {
+    match b.kind {
+        .SampledTexture1D => .Some(.D1)
+        .SampledTexture2D | .DepthTexture2D | .StorageTexture2D => .Some(.D2)
+        .SampledTexture2DArray | .DepthTexture2DArray | .StorageTexture2DArray => .Some(.D2Array)
+        .SampledTexture3D | .StorageTexture3D => .Some(.D3)
+        .SampledTextureCube => .Some(.Cube)
+        _ => .None
+    }
+}
+
+/// Source options for compiling a variant with the requested precision.
+pub fn BindingManifest.shader_desc(m: BindingManifest, format: gpu.ShaderFormat, label: str) -> gpu.ShaderDesc {
+    gpu.ShaderDesc { format, label: label.clone(), fast_math: !m.precise }
+}
+
+priv fn reserve_slot(mut used: [u32], slot: u32, mask: u32) fails { ManifestError } {
+    if slot.to_u64() >= used.len() { fail .InvalidMetalSlot }
+    if (used[slot.to_u64()] & mask) != 0u32 { fail .DuplicateMetalSlot }
+    used[slot.to_u64()] |= mask
+}
+
+/// Reserve explicit slots first. Fill gaps in logical coordinate order, independently
+/// for each Metal table. Disjoint stages may use the same index.
+pub fn BindingManifest.build(move bindings: Vec<ManifestBinding>) -> BindingManifest fails { ManifestError } {
+    BindingManifest { bindings: move bindings }.resolve()?
+}
+
+/// Validate a typed frontend or decoded manifest, preserving its program metadata.
+pub fn BindingManifest.resolve(move m: BindingManifest) -> BindingManifest fails { ManifestError } {
+    let wg = m.workgroup_size
+    if (try validate_wg_numbers(wg.x, wg.y, wg.z)) is .Err(_) { fail .InvalidMetadata }
+    let bindings = std.mem.take(mut m.bindings)
+    let limits = LayoutLimits {}
+    let metal = MetalLimits {}
+    let tables: Vec<Vec<u32>> = [
+        Vec.filled(metal.max_buffers.to_u64(), 0u32),
+        Vec.filled(metal.max_textures.to_u64(), 0u32),
+        Vec.filled(metal.max_samplers.to_u64(), 0u32),
+    ]
+    bindings.sort_by(|a, b| {
+        if a.group < b.group { .Less }
+        else if a.group > b.group { .Greater }
+        else if a.binding < b.binding { .Less }
+        else if a.binding > b.binding { .Greater }
+        else { .Equal }
+    })
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        if b.name.is_empty() { fail .InvalidName }
+        if b.stages.is_empty() || b.stages.bits > STAGE_ALL_BIT { fail .InvalidStages }
+        if b.group >= limits.max_groups || b.binding >= 1000u32 { fail .InvalidCoordinate }
+        if i > 0u64 && b.group == bindings[i - 1u64].group && b.binding == bindings[i - 1u64].binding {
+            fail .DuplicateCoordinate
+        }
+        if b.metal_slot is .Some(slot) {
+            let table = metal_slot_kind_of(b.kind).code().to_u64()
+            reserve_slot(mut tables[table], slot, b.stages.bits)?
+        }
+    }
+    for b in mut bindings {
+        if b.stride != 0u32 && (!b.kind.is_buffer() || b.stride % 4u32 != 0u32) { fail .InvalidMetadata }
+        if b.format is .Some(fmt) && (!b.kind.is_storage_texture() || !fmt.is_storage_capable()) {
+            fail .InvalidMetadata
+        }
+        let default_access: gpu.StorageAccess = if b.kind.is_readonly() { .ReadOnly } else { .ReadWrite }
+        let access = b.access ?? default_access
+        if !b.kind.is_storage_texture() && access != default_access { fail .InvalidMetadata }
+        b.access = .Some(access)
+        if b.metal_slot.is_some() { continue }
+        let table = metal_slot_kind_of(b.kind).code().to_u64()
+        let i = 0u64
+        while i < tables[table].len() && (tables[table][i] & b.stages.bits) != 0u32 { i += 1u64 }
+        reserve_slot(mut tables[table], i.to_u32(), b.stages.bits)?
+        b.metal_slot = .Some(i.to_u32())
+    }
+    m.bindings = move bindings
+    move m
+}
+
+pub fn BindingManifest.from_json(text: str) -> BindingManifest fails { ManifestError } {
+    let decoded = std.json.decode<BindingManifest>(text) catch { std.json.Bad { .. } => fail .InvalidJson }
+    decoded.resolve()?
+}
+
+pub fn BindingManifest.to_json(m: BindingManifest) -> str { std.json.encode(m) }
+
+/// Canonical layout fingerprint for ComputeVariantKey and RasterVariantKey.
+pub fn BindingManifest.fingerprint(m: BindingManifest) -> gpu.CacheKey fails { ManifestError } {
+    let sorted = m.clone().resolve()?
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(sorted.workgroup_size.x)
+    bytes.push_u32_le(sorted.workgroup_size.y)
+    bytes.push_u32_le(sorted.workgroup_size.z)
+    bytes.push_u32_le(sorted.shared_bytes)
+    put_bool(mut bytes, sorted.uses_subgroups)
+    put_bool(mut bytes, sorted.precise)
+    for b in sorted.bindings {
+        bytes.push_u32_le(b.group)
+        bytes.push_u32_le(b.binding)
+        bytes.push_u32_le(b.kind.code())
+        bytes.push_u32_le(b.stages.bits)
+        bytes.push_u32_le(b.metal_slot ?? std.u32.MAX)
+        bytes.push_u32_le(b.stride)
+        bytes.push_u32_le(match b.format { .Some(f) => texture_format_code(f), .None => std.u32.MAX })
+        bytes.push_byte(match b.access {
+            .Some(.ReadOnly) => 1u8
+            .Some(.WriteOnly) => 2u8
+            .Some(.ReadWrite) => 3u8
+            .None => 0u8
+        })
+        bytes.push_u64_le(b.name.len())
+        bytes.push_str(b.name)
+    }
+    hash_layout_bytes(bytes)
+}
+
+priv fn spirv_manifest_kind(kind: SpirvDescriptorKind, images: [SpirvImageType], id: u32) -> Option<BindingKind> {
+    match kind {
+        .UniformBuffer => return .Some(.UniformBuffer)
+        .StorageBuffer => return .Some(.StorageBufferRw)
+        .StorageBufferReadOnly => return .Some(.StorageBufferRo)
+        .Sampler => return .Some(.Sampler)
+        .Unknown | .CombinedImageSampler => return .None
+        .SampledImage | .StorageImage => {}
+    }
+    for t in images {
+        if t.id != id { continue }
+        // SPIR-V OpTypeImage Depth: 0 = not depth, 1 = depth, 2 = no indication (emitted by Slang).
+        if t.multisampled != 0u32 || t.depth > 2u32 || t.arrayed > 1u32 { return .None }
+        if t.dim == 1u32 {
+            if t.depth == 1u32 { return if t.arrayed == 1u32 { .Some(.DepthTexture2DArray) } else { .Some(.DepthTexture2D) } }
+            if kind is .StorageImage { return if t.arrayed == 1u32 { .Some(.StorageTexture2DArray) } else { .Some(.StorageTexture2D) } }
+            return if t.arrayed == 1u32 { .Some(.SampledTexture2DArray) } else { .Some(.SampledTexture2D) }
+        }
+        if t.arrayed != 0u32 || t.depth == 1u32 { return .None }
+        if t.dim == 2u32 { return if kind is .StorageImage { .Some(.StorageTexture3D) } else { .Some(.SampledTexture3D) } }
+        if kind is .StorageImage { return .None }
+        if t.dim == 0u32 { return .Some(.SampledTexture1D) }
+        if t.dim == 3u32 { return .Some(.SampledTextureCube) }
+    }
+    .None
+}
+
+/// Reflect module declarations with visibility from the selected stage.
+pub fn ShaderModule.binding_manifest(m: ShaderModule) -> BindingManifest fails { ManifestError, ModuleError } {
+    if m.format is .Wgsl {
+        m.validate()?
+        return wgsl_manifest(m.bytes, m.stage, m.workgroup)?
+    }
+    if !(m.format is .Spirv) { fail ManifestError.UnsupportedModule }
+    let wg: Option<[u32; 3]> = if m.stage == StageMask.compute() { .Some(m.workgroup) } else { .None }
+    let info = validate_spirv_module(m.bytes, m.entry, m.stage, wg)?
+    let entries: Vec<ManifestBinding> = []
+    for b in info.bindings {
+        let .Some(kind) = b.manifest_kind else { fail ManifestError.UnsupportedBinding }
+        let name = info.names.get_cloned(b.var_id) ?? "group${b.set}_binding${b.binding}"
+        entries.push(ManifestBinding {
+            name: move name, kind, group: b.set, binding: b.binding, stages: m.stage,
+            format: b.storage_format, access: b.storage_access,
+        })
+    }
+    BindingManifest {
+        bindings: move entries, workgroup_size: WorkgroupSize.from_array(m.workgroup), precise: info.has_no_contraction,
+    }.resolve()?
+}
+
+/// SPIR-V Image Format operands representable by the portable texture contract.
+priv fn spirv_storage_format(code: u32) -> Option<gpu.TextureFormat> {
+    match code {
+        1u32 => .Some(.Rgba32Float)
+        2u32 => .Some(.Rgba16Float)
+        3u32 => .Some(.R32Float)
+        4u32 => .Some(.Rgba8Unorm)
+        6u32 => .Some(.Rg32Float)
+        7u32 => .Some(.Rg16Float)
+        8u32 => .Some(.Rg11B10Float)
+        9u32 => .Some(.R16Float)
+        11u32 => .Some(.Rgb10A2Unorm)
+        13u32 => .Some(.Rg8Unorm)
+        15u32 => .Some(.R8Unorm)
+        24u32 => .Some(.R32Sint)
+        30u32 => .Some(.Rgba32Uint)
+        31u32 => .Some(.Rgba16Uint)
+        33u32 => .Some(.R32Uint)
+        35u32 => .Some(.Rg32Uint)
+        _ => .None
+    }
+}

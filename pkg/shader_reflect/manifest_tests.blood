@@ -1,0 +1,161 @@
+namespace shader_reflect
+
+test "manifest JSON round trip preserves explicit indices and visibility" {
+    let volume = ManifestBinding {
+        name: "fog", kind: .SampledTexture3D, group: 2u32, binding: 0u32,
+        stages: StageMask.fragment(), metal_slot: .Some(11u32),
+    }
+    let shadow = ManifestBinding {
+        name: "shadow", kind: .ComparisonSampler, group: 1u32, binding: 5u32,
+        stages: StageMask.fragment(), metal_slot: .Some(3u32),
+    }
+    let a = BindingManifest.build([volume.clone(), shadow.clone()])?
+    let b = BindingManifest.from_json(a.to_json())?
+    assert a == b
+    assert b.bindings[0].kind == .ComparisonSampler && b.bindings[0].binding == 5u32
+    assert b.bindings[0].metal_slot == .Some(3u32)
+    assert b.bindings[1].dimension() == .Some(.D3) && b.bindings[1].metal_slot == .Some(11u32)
+    let c = BindingManifest.build([shadow.clone(), volume.clone()])?
+    assert a.fingerprint()? == c.fingerprint()?
+    let changed = c.bindings.clone()
+    changed[0].metal_slot = .Some(2u32)
+    assert a.fingerprint()? != BindingManifest.build(move changed)?.fingerprint()?
+    assert (try BindingManifest.from_json("{}")) is .Err(.InvalidJson)
+}
+
+test "manifest reserves explicit slots before deterministic fallback and rejects collisions" {
+    let a = ManifestBinding { name: "a", kind: .UniformBuffer, group: 0u32, binding: 0u32, stages: StageMask.vertex() }
+    let b = ManifestBinding { name: "b", kind: .StorageBufferRo, group: 1u32, binding: 0u32, stages: StageMask.vertex(), metal_slot: .Some(0u32) }
+    let c = ManifestBinding { name: "c", kind: .Sampler, group: 1u32, binding: 2u32, stages: StageMask.vertex(), metal_slot: .Some(0u32) }
+    let m = BindingManifest.build([c.clone(), b.clone(), a.clone()])?
+    assert m.bindings[0].metal_slot == .Some(1u32)
+    assert (try BindingManifest.build([a.clone(), a.clone()])) is .Err(.DuplicateCoordinate)
+    a.metal_slot = .Some(0u32)
+    assert (try BindingManifest.build([a.clone(), b.clone()])) is .Err(.DuplicateMetalSlot)
+    a.stages = StageMask.fragment()
+    let _ = BindingManifest.build([a.clone(), b.clone()])?
+    a.group = 4u32
+    assert (try BindingManifest.build([a.clone()])) is .Err(.InvalidCoordinate)
+    a.group = 0u32
+    a.binding = 1000u32
+    assert (try BindingManifest.build([a.clone()])) is .Err(.InvalidCoordinate)
+    b.metal_slot = .Some(31u32)
+    assert (try BindingManifest.build([b.clone()])) is .Err(.InvalidMetalSlot)
+    c.metal_slot = .Some(16u32)
+    assert (try BindingManifest.build([c.clone()])) is .Err(.InvalidMetalSlot)
+    c.kind = .StorageTexture2D
+    c.metal_slot = .Some(128u32)
+    assert (try BindingManifest.build([c.clone()])) is .Err(.InvalidMetalSlot)
+    c.stages = StageMask.empty()
+    assert (try BindingManifest.build([c.clone()])) is .Err(.InvalidStages)
+}
+
+test "manifest reads SPIR-V image shape and WGSL declared resource types" {
+    let code = spv_vertex()
+    spv_emit(mut code, [0x0003_0005u32, 9u32, 0x00786574u32])
+    let vs = ShaderModule.from_spirv(code, "vs_main", StageMask.vertex(), [1u32; 3])?
+    let v = vs.binding_manifest()?
+    assert v.bindings.len() == 2u64
+    assert v.bindings[0].kind == .UniformBuffer
+    assert v.bindings[1].name == "tex" && v.bindings[1].kind == .SampledTexture2D
+    let source = """
+    /* outer /* nested */ @binding(44) @group(0) var ignored: sampler; */
+    @group(0) @binding(0) var<storage, read_write> dst: array<u32>;
+    @binding(5) @group(1) var cmp: sampler_comparison;
+    @group(1) @binding(10u) var fog: texture_3d<f32>;
+    @group(2) @binding(0) var tex: texture_storage_2d_array<rgba8unorm, write>;
+    @compute @workgroup_size(1) fn main() {}
+    """
+    let cs = ShaderModule.from_wgsl(source, "main", StageMask.compute(), [1u32; 3])?
+    let m = cs.binding_manifest()?
+    assert m.bindings.len() == 4u64
+    assert m.bindings[0].kind == .StorageBufferRw
+    assert m.bindings[1].kind == .ComparisonSampler && m.bindings[1].binding == 5u32
+    assert m.bindings[2].kind == .SampledTexture3D
+    assert m.bindings[3].kind == .StorageTexture2DArray
+    assert m.bindings[3].format == .Some(.Rgba8Unorm) && m.bindings[3].access == .Some(.WriteOnly)
+    let bad = ShaderModule.from_wgsl("@group(0) var broken: sampler;", "main", StageMask.compute(), [1u32; 3])?
+    assert try { let _ = bad.binding_manifest()?; false } catch { ManifestError.InvalidDeclaration => true, e => fail e }
+}
+
+test "one shared raster resource occupies its Metal index in both stages" {
+    let shared = ManifestBinding {
+        name: "frame", kind: .UniformBuffer, group: 0u32, binding: 2u32,
+        stages: StageMask.vertex().union(StageMask.fragment()), metal_slot: .Some(7u32),
+        stride: 64u32, access: .Some(.ReadOnly),
+    }
+    let m = BindingManifest.build([shared.clone()])?
+    assert m.bindings.len() == 1u64 && m.bindings[0] == shared
+    for stage in [StageMask.vertex(), StageMask.fragment()] {
+        let other = shared.clone()
+        other.name = "camera"
+        other.binding = 3u32
+        other.stages = stage
+        assert (try BindingManifest.build([shared.clone(), move other])) is .Err(.DuplicateMetalSlot)
+    }
+}
+
+test "typed manifest carries compute metadata through JSON and variant fingerprints" {
+    let output = ManifestBinding {
+        name: "output", group: 1u32, binding: 4u32, kind: .StorageTexture3D,
+        stages: StageMask.compute(), format: .Some(.Rgba16Float), access: .Some(.ReadWrite),
+    }
+    let manifest = BindingManifest {
+        bindings: [move output], workgroup_size: WorkgroupSize { x: 8u32, y: 4u32 },
+        shared_bytes: 2048u32, uses_subgroups: true, precise: true,
+    }.resolve()?
+    let m = BindingManifest.from_json(manifest.to_json())?
+    assert m == manifest && !m.shader_desc(.Msl, "test").fast_math
+    let key = m.fingerprint()?
+    m.precise = false
+    assert m.fingerprint()? != key && m.shader_desc(.Msl, "test").fast_math
+    m.precise = true
+    m.bindings[0].access = .Some(.WriteOnly)
+    assert m.fingerprint()? != key
+    m.bindings[0].access = .Some(.ReadWrite)
+    m.shared_bytes += 1u32
+    assert m.fingerprint()? != key
+    m.workgroup_size.x = 0u32
+    assert (try m.resolve()) is .Err(.InvalidMetadata)
+}
+
+test "SPIR-V manifest carries 3D storage format, access, workgroup and precision" {
+    let code = spv_compute_local_size(8u32, 4u32, 1u32)
+    spv_emit(mut code, [0x0004_0047u32, 6u32, 34u32, 1u32])
+    spv_emit(mut code, [0x0004_0047u32, 6u32, 33u32, 3u32])
+    spv_emit(mut code, [0x0003_0047u32, 6u32, 25u32])
+    spv_emit(mut code, [0x0003_0047u32, 7u32, 42u32])
+    spv_emit(mut code, [0x0009_0019u32, 4u32, 1u32, 2u32, 0u32, 0u32, 0u32, 2u32, 2u32])
+    spv_emit(mut code, [0x0004_0020u32, 5u32, 0u32, 4u32])
+    spv_emit(mut code, [0x0004_003bu32, 5u32, 6u32, 0u32])
+    let cs = ShaderModule.from_spirv(code, "main", StageMask.compute(), [8u32, 4u32, 1u32])?
+    let m = cs.binding_manifest()?
+    assert m.bindings.len() == 1u64 && m.precise
+    assert m.workgroup_size == WorkgroupSize { x: 8u32, y: 4u32 }
+    assert m.bindings[0].dimension() == .Some(.D3)
+    assert m.bindings[0].access == .Some(.WriteOnly)
+    assert m.bindings[0].format == .Some(.Rgba16Float)
+}
+
+test "SPIR-V manifest accepts OpTypeImage Depth = 2 (no indication) on 3D and 2D textures" {
+    let code = spv_header(0x0001_0300u32, 20u32)
+    spv_emit(mut code, [0x0005_000fu32, 5u32, 1u32, 0x6e69_616du32, 0u32])
+    spv_emit(mut code, [0x0006_0010u32, 1u32, 17u32, 8u32, 8u32, 1u32])
+    // Binding 2 (set 0): OpTypeImage %float 3D Depth=2 Arrayed=0 MS=0 Sampled=1 Unknown
+    spv_emit(mut code, [0x0004_0047u32, 6u32, 34u32, 0u32])
+    spv_emit(mut code, [0x0004_0047u32, 6u32, 33u32, 2u32])
+    spv_emit(mut code, [0x0009_0019u32, 4u32, 1u32, 2u32, 2u32, 0u32, 0u32, 1u32, 0u32])
+    spv_emit(mut code, [0x0004_0020u32, 5u32, 0u32, 4u32])
+    spv_emit(mut code, [0x0004_003bu32, 5u32, 6u32, 0u32])
+    // Binding 3 (set 0): OpTypeImage %float 2D Depth=2 Arrayed=0 MS=0 Sampled=1 Unknown
+    spv_emit(mut code, [0x0004_0047u32, 16u32, 34u32, 0u32])
+    spv_emit(mut code, [0x0004_0047u32, 16u32, 33u32, 3u32])
+    spv_emit(mut code, [0x0009_0019u32, 14u32, 1u32, 1u32, 2u32, 0u32, 0u32, 1u32, 0u32])
+    spv_emit(mut code, [0x0004_0020u32, 15u32, 0u32, 14u32])
+    spv_emit(mut code, [0x0004_003bu32, 15u32, 16u32, 0u32])
+    let cs = ShaderModule.from_spirv(code, "main", StageMask.compute(), [8u32, 8u32, 1u32])?
+    let m = cs.binding_manifest()?
+    assert m.bindings.len() == 2u64
+    assert m.bindings[0].kind == .SampledTexture3D && m.bindings[0].dimension() == .Some(.D3)
+    assert m.bindings[1].kind == .SampledTexture2D && m.bindings[1].dimension() == .Some(.D2)
+}

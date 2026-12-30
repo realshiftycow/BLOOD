@@ -183,6 +183,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `motion` | springs, easing curves and sequences | pure |
 | `noise` | seeded procedural noise | pure |
 | `shader` | WGSL fragment shaders that also run on the CPU | pure |
+| `shader_reflect` | shader layouts, slot mapping, SPIR-V/MSL checks and variant cache | pure |
 | `svg` | parses SVG and draws it on the CPU | pure |
 | `time` | time zones | `Fs` |
 | `timeline` | frame and shutter timing for video | pure |

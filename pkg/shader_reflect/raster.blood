@@ -1,0 +1,171 @@
+/// Raster targets and stage interface compatibility.
+namespace shader_reflect
+
+@derive(std.Eq, Copy)
+pub enum ReflectError {
+    TooManyColorTargets { count: u32 }
+    DuplicateColorTarget { location: u32 }
+    ColorTargetLocationOutOfRange { location: u32 }
+    InvalidColorFormat { location: u32 }
+    InvalidDepthFormat
+}
+
+@derive(std.Eq, Copy)
+pub struct ColorTarget {
+    pub location: u32 = 0u32
+    pub format: gpu.TextureFormat = .Rgba8Unorm
+}
+
+@derive(std.Eq, Copy)
+pub enum VaryingKind { Float, Vec2, Vec3, Vec4, Uint }
+
+pub fn VaryingKind.lanes(k: VaryingKind) -> u32 {
+    match k {
+        .Float => 1u32
+        .Vec2 => 2u32
+        .Vec3 => 3u32
+        .Vec4 => 4u32
+        .Uint => 1u32
+    }
+}
+
+pub fn VaryingKind.is_integer(k: VaryingKind) -> bool {
+    match k {
+        .Uint => true
+        _ => false
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum InterpMode { Perspective, Flat, NoPerspective }
+
+@derive(std.Eq)
+pub struct Varying {
+    pub location: u32 = 0u32
+    pub name: str = ""
+    pub kind: VaryingKind = .Float
+    pub interp: InterpMode = .Perspective
+}
+
+pub struct ReflectedRaster {
+    pub vertex_entry: str = "vs_main"
+    pub fragment_entry: str = "fs_main"
+    pub vertex_bindings: Vec<BindingEntry> = []
+    pub fragment_bindings: Vec<BindingEntry> = []
+    pub vertex_outputs: Vec<Varying> = []
+    pub fragment_inputs: Vec<Varying> = []
+    pub color_targets: Vec<ColorTarget> = []
+    pub depth_output: Option<gpu.TextureFormat> = .None
+    pub push_constant_bytes: u32 = 0u32
+    pub structs: Vec<StructDesc> = []
+}
+
+pub fn ReflectedRaster.validate_targets(r: ReflectedRaster) -> () fails { ReflectError } {
+    if r.color_targets.len() > 8u64 {
+        fail ReflectError.TooManyColorTargets { count: r.color_targets.len().to_u32() }
+    }
+    for i in 0..r.color_targets.len() {
+        let t = r.color_targets[i]
+        if t.location >= 8u32 {
+            fail ReflectError.ColorTargetLocationOutOfRange { location: t.location }
+        }
+        if t.format.is_depth_stencil() {
+            fail ReflectError.InvalidColorFormat { location: t.location }
+        }
+        for j in (i + 1u64)..r.color_targets.len() {
+            if r.color_targets[j].location == t.location {
+                fail ReflectError.DuplicateColorTarget { location: t.location }
+            }
+        }
+    }
+    match r.depth_output {
+        .Some(f) => {
+            if !f.is_depth() { fail ReflectError.InvalidDepthFormat }
+        }
+        .None => {}
+    }
+}
+
+/// Validate structs, MRT/depth targets and the varying interface before merging bindings.
+/// Raster adapters emit sizeless BindingEntry values (min_binding_size and struct_stride stay
+/// at their zero defaults); callers supply those when they need runtime size checks.
+pub fn ReflectedRaster.to_pipeline_layout(r: ReflectedRaster, options: LayoutOptions) -> PipelineLayout fails { LayoutError, ReflectError, VaryingError } {
+    for i in 0..r.structs.len() { r.structs[i].verify()? }
+    r.validate_targets()?
+    check_varying_interface(r.vertex_outputs, r.fragment_inputs)?
+    merge_stage_layouts_with_push(r.vertex_bindings, r.fragment_bindings, r.push_constant_bytes, options)?
+}
+
+pub fn ReflectedRaster.validate(r: ReflectedRaster, options: LayoutOptions) -> () fails { LayoutError, ReflectError, VaryingError } {
+    let _ = r.to_pipeline_layout(options)?
+}
+
+// ---------------------------------------------------------------------------
+// Varying interface compatibility
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, Copy)
+pub enum VaryingError {
+    DuplicateLocation { location: u32 }
+    MissingInput { location: u32 }
+    MissingOutput { location: u32 }
+    TypeMismatch { location: u32, vs: VaryingKind, fs: VaryingKind }
+    InterpMismatch { location: u32, vs: InterpMode, fs: InterpMode }
+    InvalidInterpolation { location: u32, kind: VaryingKind, interp: InterpMode }
+}
+
+priv fn find_varying(vs: [Varying], location: u32) -> Option<Varying> {
+    for v in vs {
+        if v.location == location {
+            return .Some(Varying { location: v.location, name: v.name.clone(), kind: v.kind, interp: v.interp })
+        }
+    }
+    .None
+}
+
+pub fn check_varying_interface(vs_out: [Varying], fs_in: [Varying]) -> () fails { VaryingError } {
+    for i in 0..vs_out.len() {
+        for j in (i + 1u64)..vs_out.len() {
+            if vs_out[i].location == vs_out[j].location {
+                fail VaryingError.DuplicateLocation { location: vs_out[i].location }
+            }
+        }
+    }
+    for i in 0..fs_in.len() {
+        for j in (i + 1u64)..fs_in.len() {
+            if fs_in[i].location == fs_in[j].location {
+                fail VaryingError.DuplicateLocation { location: fs_in[i].location }
+            }
+        }
+    }
+    for v in vs_out {
+        if v.kind.is_integer() && v.interp != InterpMode.Flat {
+            fail VaryingError.InvalidInterpolation { location: v.location, kind: v.kind, interp: v.interp }
+        }
+        match find_varying(fs_in, v.location) {
+            .None => fail VaryingError.MissingInput { location: v.location }
+            .Some(f) => {
+                if f.kind != v.kind {
+                    fail VaryingError.TypeMismatch { location: v.location, vs: v.kind, fs: f.kind }
+                }
+                if f.kind.is_integer() && f.interp != InterpMode.Flat {
+                    fail VaryingError.InvalidInterpolation { location: f.location, kind: f.kind, interp: f.interp }
+                }
+                if f.interp != v.interp {
+                    fail VaryingError.InterpMismatch { location: v.location, vs: v.interp, fs: f.interp }
+                }
+            }
+        }
+    }
+    for f in fs_in {
+        if f.kind.is_integer() && f.interp != InterpMode.Flat {
+            fail VaryingError.InvalidInterpolation { location: f.location, kind: f.kind, interp: f.interp }
+        }
+    }
+    for f in fs_in {
+        match find_varying(vs_out, f.location) {
+            .None => fail VaryingError.MissingOutput { location: f.location }
+            .Some(_) => {}
+        }
+    }
+}

@@ -1,0 +1,2559 @@
+/// Behavioral tests for shader_reflect: layouts, validation, cross-backend mapping, module
+/// parsing, raster interfaces, variant keys and cache serialization.
+namespace shader_reflect
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn copy_bytes(bytes: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(bytes)
+    v
+}
+
+priv fn prefix_bytes(bytes: [u8], n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { v.push_byte(bytes[i]) }
+    v
+}
+
+priv fn flip_byte(bytes: [u8], at: u64) -> Vec<u8> {
+    let v = copy_bytes(bytes)
+    v[at] = v[at] ^ 0x01u8
+    v
+}
+
+priv fn set_byte(bytes: [u8], at: u64, x: u8) -> Vec<u8> {
+    let v = copy_bytes(bytes)
+    v[at] = x
+    v
+}
+
+priv fn set_u32_in(bytes: [u8], at: u64, x: u32) -> Vec<u8> {
+    let v = copy_bytes(bytes)
+    v.put_u32_le(at, x)
+    v
+}
+
+priv fn set_u64_in(bytes: [u8], at: u64, x: u64) -> Vec<u8> {
+    let v = copy_bytes(bytes)
+    v.put_u64_le(at, x)
+    v
+}
+
+priv fn with_recomputed_header(v0: Vec<u8>, magic: u64, version: u64, device_hash: u64, source_hash: u64) -> Vec<u8> {
+    let v = copy_bytes(v0.view_of())
+    let body_len = v.len() - gpu.CACHE_HEADER_BYTES
+    let body: Vec<u8> = Vec.with_capacity<u8>(body_len)
+    for i in 0..body_len { body.push_byte(v[gpu.CACHE_HEADER_BYTES + i]) }
+    let digest = gpu.CacheHeader.payload_digest(body.view_of())
+    v.put_u64_le(0u64, magic)
+    v.put_u64_le(8u64, version)
+    v.put_u64_le(16u64, device_hash)
+    v.put_u64_le(24u64, source_hash)
+    v.put_u64_le(32u64, body_len)
+    v.put_u64_le(40u64, digest)
+    v
+}
+
+priv fn same_key(a: gpu.CacheKey, b: gpu.CacheKey) -> bool {
+    a.lo == b.lo && a.hi == b.hi
+}
+
+priv fn same_variant_key(a: VariantKey, b: VariantKey) -> bool {
+    same_key(a.key, b.key)
+}
+
+priv fn digest_filled(seed: u8) -> gpu.CacheKey {
+    let lo: u64 = seed.to_u64()
+    let hi: u64 = seed.to_u64() + 0x1000u64
+    gpu.CacheKey { lo, hi }
+}
+
+priv fn key_of(lo: u64, hi: u64) -> gpu.CacheKey { gpu.CacheKey { lo, hi } }
+
+priv fn fdesc(name: str, ty: FieldType) -> FieldDesc {
+    FieldDesc { name: name.clone(), ty }
+}
+
+priv fn e_uniform(group: u32, binding: u32, name: str, stages: StageMask) -> BindingEntry {
+    BindingEntry {
+        group: group
+        binding: binding
+        name: name.clone()
+        kind: .UniformBuffer
+        stages: stages
+        is_read: true
+        is_write: false
+    }
+}
+
+priv fn e_storage_ro(group: u32, binding: u32, name: str, stages: StageMask) -> BindingEntry {
+    BindingEntry {
+        group: group
+        binding: binding
+        name: name.clone()
+        kind: .StorageBufferRo
+        stages: stages
+        is_read: true
+        is_write: false
+    }
+}
+
+priv fn e_storage_rw(group: u32, binding: u32, name: str, stages: StageMask) -> BindingEntry {
+    BindingEntry {
+        group: group
+        binding: binding
+        name: name.clone()
+        kind: .StorageBufferRw
+        stages: stages
+        is_read: true
+        is_write: true
+    }
+}
+
+priv fn e_sampled(group: u32, binding: u32, name: str, stages: StageMask, format: Option<gpu.TextureFormat>) -> BindingEntry {
+    BindingEntry {
+        group: group
+        binding: binding
+        name: name.clone()
+        kind: .SampledTexture2D
+        stages: stages
+        tex_format: format
+        is_read: true
+        is_write: false
+    }
+}
+
+priv fn e_storage_tex(group: u32, binding: u32, name: str, stages: StageMask, format: gpu.TextureFormat, is_read: bool) -> BindingEntry {
+    BindingEntry {
+        group: group
+        binding: binding
+        name: name.clone()
+        kind: .StorageTexture2D
+        stages: stages
+        tex_format: .Some(format)
+        is_read: is_read
+        is_write: true
+    }
+}
+
+priv fn e_sampler(group: u32, binding: u32, name: str, stages: StageMask) -> BindingEntry {
+    BindingEntry {
+        group: group
+        binding: binding
+        name: name.clone()
+        kind: .Sampler
+        stages: stages
+        is_read: true
+        is_write: false
+    }
+}
+
+priv fn kind_list_has(list: [BindingKind], k: BindingKind) -> bool {
+    for x in list { if x == k { return true } }
+    false
+}
+
+priv fn all_resource_kinds() -> Vec<BindingKind> {
+    let v: Vec<BindingKind> = [
+        .UniformBuffer, .StorageBufferRo, .StorageBufferRw, .AtomicBufferU32, .AtomicBufferI32,
+        .SampledTexture1D, .SampledTexture2D, .SampledTexture3D, .SampledTexture2DArray, .SampledTextureCube,
+        .DepthTexture2D, .DepthTexture2DArray, .StorageTexture2D, .StorageTexture3D, .StorageTexture2DArray,
+        .Sampler, .ComparisonSampler,
+    ]
+    v
+}
+
+priv fn all_texture_formats() -> Vec<gpu.TextureFormat> {
+    let v: Vec<gpu.TextureFormat> = [
+        .R8Unorm, .Rg8Uint, .R16Float, .Rgba8Unorm, .Rgba8UnormSrgb, .Bgra8Unorm, .Bgra8UnormSrgb,
+        .Rgba16Float, .Rgba32Float, .Depth32Float, .Rg8Unorm, .R16Uint, .Rg16Float, .Rgba16Uint,
+        .R32Float, .R32Uint, .R32Sint, .Rg32Float, .Rg32Uint, .Rgba32Uint, .Rgb10A2Unorm,
+        .Rg11B10Float, .Depth16Unorm, .Stencil8, .Depth32FloatStencil8,
+    ]
+    v
+}
+
+// ---------------------------------------------------------------------------
+// SPIR-V builders and MSL/metallib/DXIL fixtures
+// ---------------------------------------------------------------------------
+
+priv fn spv_words_to_bytes(words: [u32]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(words.len() * 4u64)
+    for w in words { v.push_u32_le(w) }
+    v
+}
+
+priv fn spv_header(version: u32, bound: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0x0723_0203u32)
+    out.push_u32_le(version)
+    out.push_u32_le(0u32)
+    out.push_u32_le(bound)
+    out.push_u32_le(0u32)
+    out
+}
+
+priv fn spv_emit(mut out: Vec<u8>, words: [u32]) {
+    for w in words { out.push_u32_le(w) }
+}
+
+priv fn spv_set_word(bytes: [u8], word_index: u64, value: u32) -> Vec<u8> {
+    let v = copy_bytes(bytes)
+    v.put_u32_le(word_index * 4u64, value)
+    v
+}
+
+/// Real SPIR-V 1.3 compute module: entry "main" local size (8,4,1), one binding of every
+/// descriptor kind plus a push constant block, NoContraction and a sampled-image array.
+priv fn spv_reflect_compute() -> Vec<u8> {
+    let out = spv_header(0x0001_0300u32, 48u32)
+    spv_emit(mut out, [0x0005_000fu32, 5u32, 20u32, 0x6e69_616du32, 0u32])
+    spv_emit(mut out, [0x0006_0010u32, 20u32, 17u32, 8u32, 4u32, 1u32])
+    spv_emit(mut out, [0x0004_0047u32, 4u32, 34u32, 0u32])
+    spv_emit(mut out, [0x0004_0047u32, 4u32, 33u32, 0u32])
+    spv_emit(mut out, [0x0004_0047u32, 7u32, 34u32, 0u32])
+    spv_emit(mut out, [0x0004_0047u32, 7u32, 33u32, 1u32])
+    spv_emit(mut out, [0x0004_0047u32, 10u32, 34u32, 0u32])
+    spv_emit(mut out, [0x0004_0047u32, 10u32, 33u32, 2u32])
+    spv_emit(mut out, [0x0004_0047u32, 13u32, 34u32, 0u32])
+    spv_emit(mut out, [0x0004_0047u32, 13u32, 33u32, 3u32])
+    spv_emit(mut out, [0x0004_0047u32, 16u32, 34u32, 0u32])
+    spv_emit(mut out, [0x0004_0047u32, 16u32, 33u32, 4u32])
+    spv_emit(mut out, [0x0004_0047u32, 19u32, 34u32, 0u32])
+    spv_emit(mut out, [0x0004_0047u32, 19u32, 33u32, 5u32])
+    spv_emit(mut out, [0x0004_0047u32, 23u32, 34u32, 0u32])
+    spv_emit(mut out, [0x0004_0047u32, 23u32, 33u32, 6u32])
+    spv_emit(mut out, [0x0004_0047u32, 30u32, 34u32, 1u32])
+    spv_emit(mut out, [0x0004_0047u32, 30u32, 33u32, 0u32])
+    spv_emit(mut out, [0x0003_0047u32, 5u32, 3u32])
+    spv_emit(mut out, [0x0003_0047u32, 5u32, 24u32])
+    spv_emit(mut out, [0x0003_0047u32, 8u32, 3u32])
+    spv_emit(mut out, [0x0003_0047u32, 20u32, 42u32])
+    spv_emit(mut out, [0x0004_002bu32, 1u32, 28u32, 2u32])
+    spv_emit(mut out, [0x0003_001eu32, 2u32, 1u32])
+    spv_emit(mut out, [0x0004_0020u32, 3u32, 2u32, 2u32])
+    spv_emit(mut out, [0x0003_001eu32, 5u32, 1u32])
+    spv_emit(mut out, [0x0004_0020u32, 6u32, 12u32, 5u32])
+    spv_emit(mut out, [0x0003_001eu32, 8u32, 1u32])
+    spv_emit(mut out, [0x0004_0020u32, 9u32, 12u32, 8u32])
+    spv_emit(mut out, [0x0009_0019u32, 11u32, 1u32, 1u32, 0u32, 0u32, 0u32, 1u32, 0u32])
+    spv_emit(mut out, [0x0004_0020u32, 12u32, 0u32, 11u32])
+    spv_emit(mut out, [0x0009_0019u32, 14u32, 1u32, 1u32, 0u32, 0u32, 0u32, 2u32, 0u32])
+    spv_emit(mut out, [0x0004_0020u32, 15u32, 0u32, 14u32])
+    spv_emit(mut out, [0x0002_001au32, 17u32])
+    spv_emit(mut out, [0x0004_0020u32, 18u32, 0u32, 17u32])
+    spv_emit(mut out, [0x0003_001bu32, 21u32, 11u32])
+    spv_emit(mut out, [0x0004_0020u32, 22u32, 0u32, 21u32])
+    spv_emit(mut out, [0x0003_001eu32, 24u32, 1u32])
+    spv_emit(mut out, [0x0004_0020u32, 25u32, 9u32, 24u32])
+    spv_emit(mut out, [0x0004_001cu32, 27u32, 11u32, 28u32])
+    spv_emit(mut out, [0x0004_0020u32, 29u32, 0u32, 27u32])
+    spv_emit(mut out, [0x0004_003bu32, 3u32, 4u32, 2u32])
+    spv_emit(mut out, [0x0004_003bu32, 6u32, 7u32, 12u32])
+    spv_emit(mut out, [0x0004_003bu32, 9u32, 10u32, 12u32])
+    spv_emit(mut out, [0x0004_003bu32, 12u32, 13u32, 0u32])
+    spv_emit(mut out, [0x0004_003bu32, 15u32, 16u32, 0u32])
+    spv_emit(mut out, [0x0004_003bu32, 18u32, 19u32, 0u32])
+    spv_emit(mut out, [0x0004_003bu32, 22u32, 23u32, 0u32])
+    spv_emit(mut out, [0x0004_003bu32, 25u32, 26u32, 9u32])
+    spv_emit(mut out, [0x0004_003bu32, 29u32, 30u32, 0u32])
+    out
+}
+
+/// Real SPIR-V 1.3 vertex module: entry "vs_main" with a uniform buffer and sampled image.
+priv fn spv_vertex() -> Vec<u8> {
+    let out = spv_header(0x0001_0300u32, 16u32)
+    spv_emit(mut out, [0x0005_000fu32, 0u32, 2u32, 0x6d5f_7376u32, 0x006e_6961u32])
+    spv_emit(mut out, [0x0004_0047u32, 6u32, 34u32, 0u32])
+    spv_emit(mut out, [0x0004_0047u32, 6u32, 33u32, 0u32])
+    spv_emit(mut out, [0x0004_0047u32, 9u32, 34u32, 0u32])
+    spv_emit(mut out, [0x0004_0047u32, 9u32, 33u32, 1u32])
+    spv_emit(mut out, [0x0003_001eu32, 3u32, 1u32])
+    spv_emit(mut out, [0x0004_0020u32, 4u32, 2u32, 3u32])
+    spv_emit(mut out, [0x0009_0019u32, 7u32, 1u32, 1u32, 0u32, 0u32, 0u32, 1u32, 0u32])
+    spv_emit(mut out, [0x0004_0020u32, 8u32, 0u32, 7u32])
+    spv_emit(mut out, [0x0004_003bu32, 4u32, 6u32, 2u32])
+    spv_emit(mut out, [0x0004_003bu32, 8u32, 9u32, 0u32])
+    out
+}
+
+priv fn spv_fragment() -> Vec<u8> {
+    let out = spv_header(0x0001_0300u32, 8u32)
+    spv_emit(mut out, [0x0005_000fu32, 4u32, 2u32, 0x6d5f_7366u32, 0x006e_6961u32])
+    out
+}
+
+priv fn spv_compute_local_size(x: u32, y: u32, z: u32) -> Vec<u8> {
+    let out = spv_header(0x0001_0300u32, 8u32)
+    spv_emit(mut out, [0x0005_000fu32, 5u32, 1u32, 0x6e69_616du32, 0u32])
+    spv_emit(mut out, [0x0006_0010u32, 1u32, 17u32, x, y, z])
+    out
+}
+
+priv fn spv_compute_local_size_id() -> Vec<u8> {
+    let out = spv_header(0x0001_0300u32, 10u32)
+    spv_emit(mut out, [0x0005_000fu32, 5u32, 1u32, 0x6e69_616du32, 0u32])
+    spv_emit(mut out, [0x0004_002bu32, 9u32, 2u32, 8u32])
+    spv_emit(mut out, [0x0004_002bu32, 9u32, 3u32, 4u32])
+    spv_emit(mut out, [0x0004_002bu32, 9u32, 4u32, 1u32])
+    spv_emit(mut out, [0x0006_014bu32, 1u32, 38u32, 2u32, 3u32, 4u32])
+    out
+}
+
+priv fn spv_compute_no_local_size() -> Vec<u8> {
+    let out = spv_header(0x0001_0300u32, 8u32)
+    spv_emit(mut out, [0x0005_000fu32, 5u32, 1u32, 0x6e69_616du32, 0u32])
+    out
+}
+
+priv fn metallib_stub() -> Vec<u8> {
+    let v = Vec.filled(88u64, 0u8)
+    v[0u64] = 0x4du8
+    v[1u64] = 0x54u8
+    v[2u64] = 0x4cu8
+    v[3u64] = 0x42u8
+    v.put_u64_le(16u64, 88u64)
+    v
+}
+
+priv fn dxbc_stub() -> Vec<u8> {
+    let v = Vec.filled(32u64, 0u8)
+    v.put_u32_le(0u64, 0x4342_5844u32)
+    v.put_u32_le(24u64, 32u32)
+    v.put_u32_le(28u64, 0u32)
+    v
+}
+
+priv fn dxbc_one_chunk() -> Vec<u8> {
+    let v = Vec.filled(48u64, 0u8)
+    v.put_u32_le(0u64, 0x4342_5844u32)
+    v.put_u32_le(24u64, 48u32)
+    v.put_u32_le(28u64, 1u32)
+    v.put_u32_le(32u64, 40u32)
+    v
+}
+
+// ---------------------------------------------------------------------------
+// 1. Stage masks, resource kinds and texture format codes
+// ---------------------------------------------------------------------------
+
+test "stage masks, resource kind predicates and unique texture format codes" {
+    assert STAGE_VERTEX_BIT == 1u32 && STAGE_FRAGMENT_BIT == 2u32 && STAGE_COMPUTE_BIT == 4u32 && STAGE_ALL_BIT == 7u32
+    assert StageMask.empty().is_empty() && StageMask.empty().bits == 0u32
+    assert StageMask.vertex().bits == 1u32 && StageMask.fragment().bits == 2u32
+    assert StageMask.compute().bits == 4u32 && StageMask.all().bits == 7u32
+    let vf = StageMask.vertex().union(StageMask.fragment())
+    assert vf.bits == 3u32 && vf.contains(StageMask.vertex()) && vf.contains(StageMask.fragment())
+    assert !vf.contains(StageMask.compute()) && !vf.contains(StageMask.all())
+    assert vf.stage_count() == 2u32 && !vf.is_single() && !vf.is_empty()
+    assert StageMask.all().contains(StageMask.vertex().union(StageMask.compute()))
+    assert StageMask.vertex().intersect(vf) == StageMask.vertex()
+    assert StageMask.compute().intersect(vf).is_empty()
+    assert StageMask.vertex().is_single() && StageMask.fragment().is_single() && StageMask.compute().is_single()
+    assert !StageMask.all().is_single() && !StageMask.empty().is_single()
+    assert StageMask.all().stage_count() == 3u32 && StageMask.empty().stage_count() == 0u32
+
+    let kinds = all_resource_kinds()
+    assert kinds.len() == 17u64
+    let buffers: [BindingKind] = [.UniformBuffer, .StorageBufferRo, .StorageBufferRw, .AtomicBufferU32, .AtomicBufferI32]
+    let uniforms: [BindingKind] = [.UniformBuffer]
+    let storage_buffers: [BindingKind] = [.StorageBufferRo, .StorageBufferRw]
+    let atomics: [BindingKind] = [.AtomicBufferU32, .AtomicBufferI32]
+    let sampled_tex: [BindingKind] = [.SampledTexture1D, .SampledTexture2D, .SampledTexture3D, .SampledTexture2DArray, .SampledTextureCube]
+    let depth_tex: [BindingKind] = [.DepthTexture2D, .DepthTexture2DArray]
+    let storage_tex: [BindingKind] = [.StorageTexture2D, .StorageTexture3D, .StorageTexture2DArray]
+    let textures: [BindingKind] = [
+        .SampledTexture1D, .SampledTexture2D, .SampledTexture3D, .SampledTexture2DArray, .SampledTextureCube,
+        .DepthTexture2D, .DepthTexture2DArray, .StorageTexture2D, .StorageTexture3D, .StorageTexture2DArray,
+    ]
+    let samplers: [BindingKind] = [.Sampler, .ComparisonSampler]
+    let readonly: [BindingKind] = [
+        .UniformBuffer, .StorageBufferRo, .SampledTexture1D, .SampledTexture2D, .SampledTexture3D,
+        .SampledTexture2DArray, .SampledTextureCube, .DepthTexture2D, .DepthTexture2DArray,
+        .Sampler, .ComparisonSampler,
+    ]
+    for k in kinds {
+        assert k.is_buffer() == kind_list_has(buffers, k)
+        assert k.is_uniform() == kind_list_has(uniforms, k)
+        assert k.is_storage_buffer() == kind_list_has(storage_buffers, k)
+        assert k.is_atomic() == kind_list_has(atomics, k)
+        assert k.is_sampled_texture() == kind_list_has(sampled_tex, k)
+        assert k.is_depth_texture() == kind_list_has(depth_tex, k)
+        assert k.is_storage_texture() == kind_list_has(storage_tex, k)
+        assert k.is_texture() == kind_list_has(textures, k)
+        assert k.is_sampler() == kind_list_has(samplers, k)
+        assert k.is_readonly() == kind_list_has(readonly, k)
+        assert k.is_writable() == !k.is_readonly()
+    }
+    for i in 0..kinds.len() {
+        assert kinds[i].code() < 17u32
+        for j in (i + 1u64)..kinds.len() {
+            assert kinds[i].code() != kinds[j].code()
+        }
+    }
+    let ub_kind: BindingKind = .UniformBuffer
+    let cs_kind: BindingKind = .ComparisonSampler
+    assert ub_kind.code() == 0u32 && cs_kind.code() == 16u32
+
+    let formats = all_texture_formats()
+    assert formats.len() == 25u64
+    for i in 0..formats.len() {
+        let c = texture_format_code(formats[i])
+        assert c < 25u32
+        for j in (i + 1u64)..formats.len() {
+            assert c != texture_format_code(formats[j])
+        }
+    }
+    assert texture_format_code(.R8Unorm) == 0u32 && texture_format_code(.Depth32FloatStencil8) == 24u32
+}
+
+// ---------------------------------------------------------------------------
+// 2. std140 / std430 struct layouts
+// ---------------------------------------------------------------------------
+
+test "std140 and std430 struct layout offsets, padding, vec3, mats and arrays" {
+    let v3f: [FieldDesc] = [fdesc("dir", .Vec3), fdesc("intensity", .F32)]
+    let s140 = StructDesc.build("V3F", .Std140, v3f)?
+    assert s140.size == 16u32 && s140.align == 16u32 && s140.padding == 0u32 && s140.stride == 16u32
+    assert s140.offset_of("dir") == .Some(0u32) && s140.offset_of("intensity") == .Some(12u32)
+    let s430 = StructDesc.build("V3F", .Std430, v3f)?
+    assert s430.size == 16u32 && s430.align == 16u32 && s430.padding == 0u32
+
+    let twof: [FieldDesc] = [fdesc("a", .F32), fdesc("b", .F32)]
+    let t140 = StructDesc.build("TwoF", .Std140, twof)?
+    assert t140.size == 16u32 && t140.align == 16u32 && t140.padding == 8u32
+    let t430 = StructDesc.build("TwoF", .Std430, twof)?
+    assert t430.size == 8u32 && t430.align == 4u32 && t430.padding == 0u32
+    match t140.field("b") {
+        .Some(f) => assert f.offset == 4u32 && f.pad_before == 0u32 && f.size == 4u32
+        .None => assert false
+    }
+
+    let mats: [FieldDesc] = [fdesc("m3", .Mat3), fdesc("v", .Vec4)]
+    let m140 = StructDesc.build("Mats", .Std140, mats)?
+    assert m140.size == 64u32 && m140.align == 16u32 && m140.padding == 0u32
+    match m140.field("m3") {
+        .Some(f) => assert f.offset == 0u32 && f.size == 48u32 && f.align == 16u32
+        .None => assert false
+    }
+    assert m140.offset_of("v") == .Some(48u32)
+    let m4 = StructDesc.build("M4", .Std430, [fdesc("m4", .Mat4)])?
+    assert m4.size == 64u32 && m4.align == 16u32 && m4.offset_of("m4") == .Some(0u32)
+    let m3only = StructDesc.build("M3", .Std430, [fdesc("m3", .Mat3)])?
+    assert m3only.size == 48u32 && m3only.align == 16u32 && m3only.padding == 0u32
+
+    let arr140: [FieldDesc] = [fdesc("arr", .Array { elem: .F32, count: 3u32 }), fdesc("tail", .F32)]
+    let a140 = StructDesc.build("Arr140", .Std140, arr140)?
+    assert a140.size == 64u32 && a140.align == 16u32 && a140.padding == 12u32
+    match a140.field("arr") {
+        .Some(f) => assert f.offset == 0u32 && f.size == 48u32 && f.align == 16u32 && f.array_stride == 16u32
+        .None => assert false
+    }
+    assert a140.offset_of("tail") == .Some(48u32)
+    let a430 = StructDesc.build("Arr430", .Std430, arr140)?
+    assert a430.size == 16u32 && a430.align == 4u32 && a430.padding == 0u32
+    match a430.field("arr") {
+        .Some(f) => assert f.offset == 0u32 && f.size == 12u32 && f.align == 4u32 && f.array_stride == 4u32
+        .None => assert false
+    }
+    assert a430.offset_of("tail") == .Some(12u32)
+
+    let arrv3: [FieldDesc] = [fdesc("v", .Array { elem: .Vec3, count: 2u32 })]
+    let av140 = StructDesc.build("ArrV3", .Std140, arrv3)?
+    let av430 = StructDesc.build("ArrV3", .Std430, arrv3)?
+    assert av140.size == 32u32 && av430.size == 32u32
+    match av140.field("v") {
+        .Some(f) => assert f.array_stride == 16u32 && f.size == 32u32 && f.align == 16u32
+        .None => assert false
+    }
+    match av430.field("v") {
+        .Some(f) => assert f.array_stride == 16u32 && f.size == 32u32 && f.align == 16u32
+        .None => assert false
+    }
+    let am = StructDesc.build("ArrM4", .Std430, [fdesc("m", .Array { elem: .Mat4, count: 2u32 })])?
+    assert am.size == 128u32
+    match am.field("m") {
+        .Some(f) => assert f.array_stride == 64u32
+        .None => assert false
+    }
+
+    let gap = StructDesc.build("Gap", .Std430, [fdesc("a", .F32), fdesc("b", .Vec2)])?
+    assert gap.size == 16u32 && gap.padding == 0u32
+    match gap.field("b") {
+        .Some(f) => assert f.offset == 8u32 && f.pad_before == 4u32 && f.size == 8u32
+        .None => assert false
+    }
+    let gap140 = StructDesc.build("Gap140", .Std140, [fdesc("a", .F32), fdesc("b", .Vec4)])?
+    assert gap140.size == 32u32 && gap140.padding == 0u32
+    match gap140.field("b") {
+        .Some(f) => assert f.offset == 16u32 && f.pad_before == 12u32
+        .None => assert false
+    }
+
+    let ety: FieldType = .UVec3
+    assert ety.align_of(.Std140) == 16u32 && ety.size_of(.Std140)? == 12u32
+    assert ety.as_elem() == .Some(.UVec3)
+    let i4: FieldType = .IVec4
+    assert i4.size_of(.Std430)? == 16u32 && i4.align_of(.Std430) == 16u32
+    let aty: FieldType = .Array { elem: .I32, count: 4u32 }
+    assert aty.align_of(.Std140) == 16u32 && aty.array_stride_of(.Std140) == 16u32 && aty.size_of(.Std140)? == 64u32
+    assert aty.align_of(.Std430) == 4u32 && aty.array_stride_of(.Std430) == 4u32 && aty.size_of(.Std430)? == 16u32
+    assert aty.as_elem() == .None && aty.array_stride_of(.Std140) == 16u32
+    let scalar: FieldType = .F32
+    assert scalar.array_stride_of(.Std430) == 0u32
+}
+
+test "struct build rejects empty names, duplicates, zero arrays and overflow" {
+    let empty: [FieldDesc] = []
+    let e_empty = try { let _ = StructDesc.build("E", .Std140, empty)?
+        false } catch { LayoutError.EmptyStruct {} => true, err => fail err }
+    assert e_empty
+    let e_noname = try { let _ = StructDesc.build("", .Std140, [fdesc("a", .F32)])?
+        false } catch { LayoutError.EmptyStructName {} => true, err => fail err }
+    assert e_noname
+    let fields: [FieldDesc] = [fdesc("a", .F32), fdesc("", .F32)]
+    let e_fname = try { let _ = StructDesc.build("F", .Std430, fields)?
+        false } catch { LayoutError.EmptyFieldName { index } => index == 1u32, err => fail err }
+    assert e_fname
+    let dup: [FieldDesc] = [fdesc("x", .F32), fdesc("x", .Vec2)]
+    let e_dup = try { let _ = StructDesc.build("D", .Std430, dup)?
+        false } catch { LayoutError.DuplicateField { name } => name == "x", err => fail err }
+    assert e_dup
+    let zero: [FieldDesc] = [fdesc("a", .Array { elem: .F32, count: 0u32 })]
+    let e_zero = try { let _ = StructDesc.build("Z", .Std430, zero)?
+        false } catch { LayoutError.ZeroArrayCount { name } => name == "a", err => fail err }
+    assert e_zero
+    let huge: [FieldDesc] = [fdesc("m", .Array { elem: .Mat4, count: 100000000u32 })]
+    let e_over = try { let _ = StructDesc.build("H", .Std430, huge)?
+        false } catch { LayoutError.Overflow {} => true, err => fail err }
+    assert e_over
+    let big_arr: FieldType = .Array { elem: .F32, count: 268435456u32 }
+    let array_overflows = try { let _ = big_arr.size_of(.Std140)?
+        false } catch { LayoutError.Overflow {} => true, err => fail err }
+    assert array_overflows
+    let big_mat: FieldType = .Array { elem: .Mat4, count: 4294967295u32 }
+    let matrix_array_overflows = try { let _ = big_mat.size_of(.Std430)?
+        false } catch { LayoutError.Overflow {} => true, err => fail err }
+    assert matrix_array_overflows
+}
+
+test "StructDesc.verify accepts valid builds and rejects tampered layouts" {
+    let ok140 = StructDesc.build("Ok140", .Std140, [fdesc("a", .Vec3), fdesc("b", .F32)])?
+    ok140.verify()?
+    let ok430 = StructDesc.build("Ok430", .Std430, [fdesc("a", .F32), fdesc("b", .Vec2)])?
+    ok430.verify()?
+
+    let v = StructDesc.build("V", .Std140, [fdesc("v", .Vec3)])?
+    v.fields[0u64].offset = 4u32
+    v.fields[0u64].align = 4u32
+    let r1 = try { v.verify()?
+        false } catch { LayoutError.InvalidAlignment { align, .. } => align == 4u32, err => fail err }
+    assert r1
+
+    let ov = StructDesc.build("Ov", .Std430, [fdesc("a", .F32), fdesc("b", .Vec4)])?
+    ov.fields[1u64].offset = 0u32
+    let r2 = try { ov.verify()?
+        false } catch { LayoutError.FieldOverlap { name } => name == "b", err => fail err }
+    assert r2
+
+    let arr = StructDesc.build("Arr", .Std140, [fdesc("a", .Array { elem: .F32, count: 4u32 })])?
+    arr.fields[0u64].array_stride = 4u32
+    let r3 = try { arr.verify()?
+        false } catch { LayoutError.FieldStrideMismatch { name, expected, actual } => name == "a" && expected == 16u32 && actual == 4u32, err => fail err }
+    assert r3
+    let arr0 = StructDesc.build("Arr0", .Std140, [fdesc("a", .Array { elem: .F32, count: 4u32 })])?
+    arr0.fields[0u64].ty = .Array { elem: .F32, count: 0u32 }
+    let r4 = try { arr0.verify()?
+        false } catch { LayoutError.ZeroArrayCount { name } => name == "a", err => fail err }
+    assert r4
+
+    let sz = StructDesc.build("Sz", .Std430, [fdesc("a", .F32)])?
+    sz.size = 8u32
+    sz.stride = 8u32
+    let r5 = try { sz.verify()?
+        false } catch { LayoutError.StructSizeMismatch { size, expected } => size == 8u32 && expected == 4u32, err => fail err }
+    assert r5
+
+    let fsize = StructDesc.build("Fs", .Std430, [fdesc("a", .F32)])?
+    fsize.fields[0u64].size = 8u32
+    let r6 = try { fsize.verify()?
+        false } catch { LayoutError.FieldSizeMismatch { name, expected, actual } => name == "a" && expected == 4u32 && actual == 8u32, err => fail err }
+    assert r6
+
+    let str = StructDesc.build("St", .Std140, [fdesc("a", .F32)])?
+    str.align = 8u32
+    let r7 = try { str.verify()?
+        false } catch { LayoutError.InvalidAlignment { align, .. } => align == 8u32, err => fail err }
+    assert r7
+
+    let stride = StructDesc.build("Stride", .Std430, [fdesc("a", .F32)])?
+    stride.stride = 8u32
+    let r8 = try { stride.verify()?
+        false } catch { LayoutError.InvalidAlignment { field_offset, .. } => field_offset == 8u32, err => fail err }
+    assert r8
+
+    let dup = StructDesc.build("Dup", .Std430, [fdesc("a", .F32), fdesc("b", .F32)])?
+    dup.fields[1u64].name = "a"
+    let r9 = try { dup.verify()?
+        false } catch { LayoutError.DuplicateField { name } => name == "a", err => fail err }
+    assert r9
+
+    let emptyname = StructDesc.build("EN", .Std430, [fdesc("a", .F32)])?
+    emptyname.fields[0u64].name = ""
+    let r10 = try { emptyname.verify()?
+        false } catch { LayoutError.EmptyFieldName { index } => index == 0u32, err => fail err }
+    assert r10
+
+    let emptystruct = StructDesc.build("ES", .Std430, [fdesc("a", .F32)])?
+    emptystruct.name = ""
+    let r11 = try { emptystruct.verify()?
+        false } catch { LayoutError.EmptyStructName {} => true, err => fail err }
+    assert r11
+
+    let nonarr = StructDesc.build("NA", .Std430, [fdesc("a", .F32)])?
+    nonarr.fields[0u64].array_stride = 4u32
+    let r12 = try { nonarr.verify()?
+        false } catch { LayoutError.FieldStrideMismatch { name, expected, actual } => name == "a" && expected == 0u32 && actual == 4u32, err => fail err }
+    assert r12
+
+    let badsize = StructDesc.build("BS", .Std140, [fdesc("a", .F32)])?
+    badsize.fields[0u64].offset = 2u32
+    let r13 = try { badsize.verify()?
+        false } catch { LayoutError.InvalidAlignment { field_offset, align } => field_offset == 2u32 && align == 4u32, err => fail err }
+    assert r13
+    let badfield_align = StructDesc.build("BA", .Std430, [fdesc("a", .F32)])?
+    badfield_align.fields[0u64].align = 8u32
+    let r14 = try { badfield_align.verify()?
+        false } catch { LayoutError.InvalidAlignment { align, .. } => align == 8u32, err => fail err }
+    assert r14
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bind group and pipeline layouts
+// ---------------------------------------------------------------------------
+
+test "bind group layouts canonicalize, validate bindings and enforce limits" {
+    let lo = LayoutOptions {}
+    let e0 = e_uniform(0u32, 0u32, "a", StageMask.vertex())
+    let e1 = e_uniform(0u32, 1u32, "b", StageMask.vertex())
+    let e2 = e_uniform(0u32, 2u32, "c", StageMask.vertex())
+    let l1 = build_bind_group_layout(0u32, [e2.clone(), e0.clone(), e1.clone()], lo)?
+    let l2 = build_bind_group_layout(0u32, [e1.clone(), e2.clone(), e0.clone()], lo)?
+    assert l1.group == 0u32 && l1.entries.len() == 3u64
+    assert l1.entries[0u64].binding == 0u32 && l1.entries[1u64].binding == 1u32 && l1.entries[2u64].binding == 2u32
+    assert same_key(l1.fingerprint, l2.fingerprint)
+    let renamed = e_uniform(0u32, 0u32, "renamed", StageMask.vertex())
+    let l4 = build_bind_group_layout(0u32, [renamed, e1.clone(), e2.clone()], lo)?
+    assert !same_key(l1.fingerprint, l4.fingerprint)
+    let staged = e_uniform(0u32, 0u32, "a", StageMask.fragment())
+    let l5 = build_bind_group_layout(0u32, [staged, e1.clone(), e2.clone()], lo)?
+    assert !same_key(l1.fingerprint, l5.fingerprint)
+
+    let dup = e_uniform(0u32, 1u32, "dup", StageMask.vertex())
+    let e_dup = try { let _ = build_bind_group_layout(0u32, [e0.clone(), e1.clone(), dup], lo)?
+        false } catch { LayoutError.DuplicateBinding { group, binding } => group == 0u32 && binding == 1u32, err => fail err }
+    assert e_dup
+    let wrong_group = e_uniform(1u32, 0u32, "x", StageMask.vertex())
+    let e_gm = try { let _ = build_bind_group_layout(0u32, [wrong_group], lo)?
+        false } catch { LayoutError.GroupMismatch { group, entry_group } => group == 0u32 && entry_group == 1u32, err => fail err }
+    assert e_gm
+
+    let nostage = e_uniform(0u32, 0u32, "u", StageMask.empty())
+    let r1 = try { let _ = build_bind_group_layout(0u32, [nostage], lo)?
+        false } catch { LayoutError.EmptyStageMask { binding, .. } => binding == 0u32, err => fail err }
+    assert r1
+    let badstage = e_uniform(0u32, 0u32, "u", StageMask { bits: 8u32 })
+    let r2 = try { let _ = build_bind_group_layout(0u32, [badstage], lo)?
+        false } catch { LayoutError.InvalidStageMask { binding, .. } => binding == 0u32, err => fail err }
+    assert r2
+    let zeroarr = e_uniform(0u32, 0u32, "u", StageMask.fragment())
+    zeroarr.array_count = 0u32
+    let r3 = try { let _ = build_bind_group_layout(0u32, [zeroarr], lo)?
+        false } catch { LayoutError.ZeroArrayCountBinding { binding, .. } => binding == 0u32, err => fail err }
+    assert r3
+    let dyntex = e_sampled(0u32, 0u32, "t", StageMask.fragment(), .None)
+    dyntex.has_dynamic_offset = true
+    let r4 = try { let _ = build_bind_group_layout(0u32, [dyntex], lo)?
+        false } catch { LayoutError.DynamicOffsetOnNonBuffer { binding, .. } => binding == 0u32, err => fail err }
+    assert r4
+    let dynarr = e_uniform(0u32, 0u32, "u", StageMask.fragment())
+    dynarr.has_dynamic_offset = true
+    dynarr.array_count = 4u32
+    let r5 = try { let _ = build_bind_group_layout(0u32, [dynarr], lo)?
+        false } catch { LayoutError.DynamicOffsetArray { binding, .. } => binding == 0u32, err => fail err }
+    assert r5
+    let dyn_ok = e_uniform(0u32, 0u32, "u", StageMask.fragment())
+    dyn_ok.has_dynamic_offset = true
+    let ld = build_bind_group_layout(0u32, [dyn_ok], lo)?
+    assert ld.entries[0u64].has_dynamic_offset
+
+    let ro_write = e_storage_ro(0u32, 0u32, "ro", StageMask.compute())
+    ro_write.is_write = true
+    let r6 = try { let _ = build_bind_group_layout(0u32, [ro_write], lo)?
+        false } catch { LayoutError.ReadOnlyWritable { binding, .. } => binding == 0u32, err => fail err }
+    assert r6
+    let uniform_write = e_uniform(0u32, 0u32, "u", StageMask.compute())
+    uniform_write.is_write = true
+    let r7 = try { let _ = build_bind_group_layout(0u32, [uniform_write], lo)?
+        false } catch { LayoutError.ReadOnlyWritable { binding, .. } => binding == 0u32, err => fail err }
+    assert r7
+    let rw_no_write = e_storage_rw(0u32, 0u32, "rw", StageMask.compute())
+    rw_no_write.is_write = false
+    let r8 = try { let _ = build_bind_group_layout(0u32, [rw_no_write], lo)?
+        false } catch { LayoutError.ReadOnlyWritable { binding, .. } => binding == 0u32, err => fail err }
+    assert r8
+    let rw_vs = e_storage_rw(0u32, 0u32, "rw", StageMask.vertex())
+    let r9 = try { let _ = build_bind_group_layout(0u32, [rw_vs.clone()], lo)?
+        false } catch { LayoutError.WritableStorageInVertex { binding, .. } => binding == 0u32, err => fail err }
+    assert r9
+    let allow = LayoutOptions { allow_writable_in_vertex: true }
+    let l_allow = build_bind_group_layout(0u32, [rw_vs.clone()], allow)?
+    assert l_allow.entries.len() == 1u64
+    let l_frag = build_bind_group_layout(0u32, [e_storage_rw(0u32, 0u32, "rw", StageMask.fragment())], lo)?
+    assert l_frag.entries.len() == 1u64
+
+    let st_missing = e_storage_tex(0u32, 0u32, "s", StageMask.compute(), .Rgba32Float, false)
+    st_missing.tex_format = .None
+    let r10 = try { let _ = build_bind_group_layout(0u32, [st_missing], lo)?
+        false } catch { LayoutError.StorageTextureMissingFormat { binding, .. } => binding == 0u32, err => fail err }
+    assert r10
+    let st_depth = e_storage_tex(0u32, 0u32, "s", StageMask.compute(), .Depth32Float, false)
+    let r11 = try { let _ = build_bind_group_layout(0u32, [st_depth], lo)?
+        false } catch { LayoutError.StorageTextureDepthFormat { binding, .. } => binding == 0u32, err => fail err }
+    assert r11
+    let st_bgra = e_storage_tex(0u32, 0u32, "s", StageMask.compute(), .Bgra8Unorm, false)
+    let r12 = try { let _ = build_bind_group_layout(0u32, [st_bgra], lo)?
+        false } catch { LayoutError.StorageTextureUnsupportedFormat { binding, .. } => binding == 0u32, err => fail err }
+    assert r12
+    let st_ok = e_storage_tex(0u32, 0u32, "s", StageMask.compute(), .Rgba32Float, true)
+    let l_st = build_bind_group_layout(0u32, [st_ok], lo)?
+    assert l_st.entries[0u64].is_read && l_st.entries[0u64].is_write
+
+    let fmt_nontex = e_uniform(0u32, 0u32, "u", StageMask.fragment())
+    fmt_nontex.tex_format = .Some(.Rgba8Unorm)
+    let r13 = try { let _ = build_bind_group_layout(0u32, [fmt_nontex], lo)?
+        false } catch { LayoutError.FormatOnNonTexture { binding, .. } => binding == 0u32, err => fail err }
+    assert r13
+
+    let badstride = e_storage_ro(0u32, 0u32, "s", StageMask.compute())
+    badstride.struct_stride = 6u64
+    let r14 = try { let _ = build_bind_group_layout(0u32, [badstride], lo)?
+        false } catch { LayoutError.InvalidStride { binding, .. } => binding == 0u32, err => fail err }
+    assert r14
+    let unaligned = e_storage_ro(0u32, 0u32, "s", StageMask.compute())
+    unaligned.struct_stride = 16u64
+    unaligned.min_binding_size = 24u64
+    let r15 = try { let _ = build_bind_group_layout(0u32, [unaligned], lo)?
+        false } catch { LayoutError.UnalignedBindingSize { min_binding_size, struct_stride, .. } => min_binding_size == 24u64 && struct_stride == 16u64, err => fail err }
+    assert r15
+    let aligned = e_storage_ro(0u32, 0u32, "s", StageMask.compute())
+    aligned.struct_stride = 16u64
+    aligned.min_binding_size = 32u64
+    let l_aligned = build_bind_group_layout(0u32, [aligned], lo)?
+    assert l_aligned.entries[0u64].min_binding_size == 32u64
+
+    let opt_bind = LayoutOptions { limits: LayoutLimits { max_bindings_per_group: 2u32 } }
+    let r16 = try {
+        let _ = build_bind_group_layout(0u32, [e_uniform(0u32, 0u32, "a", StageMask.fragment()), e_uniform(0u32, 1u32, "b", StageMask.fragment()), e_uniform(0u32, 2u32, "c", StageMask.fragment())], opt_bind)?
+        false
+    } catch { LayoutError.LimitExceeded { resource, count, max } => resource == .BindingsPerGroup && count == 3u32 && max == 2u32, err => fail err }
+    assert r16
+    let opt_sb = LayoutOptions { limits: LayoutLimits { max_storage_buffers: 1u32 } }
+    let r17 = try {
+        let _ = build_bind_group_layout(0u32, [e_storage_ro(0u32, 0u32, "a", StageMask.fragment()), e_storage_ro(0u32, 1u32, "b", StageMask.fragment())], opt_sb)?
+        false
+    } catch { LayoutError.LimitExceeded { resource, .. } => resource == .StorageBuffers, err => fail err }
+    assert r17
+    let opt_ub = LayoutOptions { limits: LayoutLimits { max_uniform_buffers: 1u32 } }
+    let r18 = try {
+        let _ = build_bind_group_layout(0u32, [e_uniform(0u32, 0u32, "a", StageMask.fragment()), e_uniform(0u32, 1u32, "b", StageMask.fragment())], opt_ub)?
+        false
+    } catch { LayoutError.LimitExceeded { resource, .. } => resource == .UniformBuffers, err => fail err }
+    assert r18
+    let opt_dyn = LayoutOptions { limits: LayoutLimits { max_dynamic_offsets: 1u32 } }
+    let u1 = e_uniform(0u32, 0u32, "a", StageMask.fragment())
+    u1.has_dynamic_offset = true
+    let u2 = e_uniform(0u32, 1u32, "b", StageMask.fragment())
+    u2.has_dynamic_offset = true
+    let r19 = try { let _ = build_bind_group_layout(0u32, [u1, u2], opt_dyn)?
+        false } catch { LayoutError.LimitExceeded { resource, .. } => resource == .DynamicOffsets, err => fail err }
+    assert r19
+    let opt_st = LayoutOptions { limits: LayoutLimits { max_sampled_textures: 1u32 } }
+    let r20 = try {
+        let _ = build_bind_group_layout(0u32, [e_sampled(0u32, 0u32, "a", StageMask.fragment(), .None), e_sampled(0u32, 1u32, "b", StageMask.fragment(), .None)], opt_st)?
+        false
+    } catch { LayoutError.LimitExceeded { resource, .. } => resource == .SampledTextures, err => fail err }
+    assert r20
+    let opt_sw = LayoutOptions { limits: LayoutLimits { max_storage_textures: 1u32 } }
+    let r21 = try {
+        let _ = build_bind_group_layout(0u32, [e_storage_tex(0u32, 0u32, "a", StageMask.compute(), .Rgba8Unorm, false), e_storage_tex(0u32, 1u32, "b", StageMask.compute(), .Rgba8Unorm, false)], opt_sw)?
+        false
+    } catch { LayoutError.LimitExceeded { resource, .. } => resource == .StorageTextures, err => fail err }
+    assert r21
+    let opt_smp = LayoutOptions { limits: LayoutLimits { max_samplers: 1u32 } }
+    let r22 = try {
+        let _ = build_bind_group_layout(0u32, [e_sampler(0u32, 0u32, "a", StageMask.fragment()), e_sampler(0u32, 1u32, "b", StageMask.fragment())], opt_smp)?
+        false
+    } catch { LayoutError.LimitExceeded { resource, .. } => resource == .Samplers, err => fail err }
+    assert r22
+    let opt_groups = LayoutOptions { limits: LayoutLimits { max_groups: 2u32 } }
+    let r23 = try { let _ = build_bind_group_layout(2u32, [e_uniform(2u32, 0u32, "a", StageMask.fragment())], opt_groups)?
+        false } catch { LayoutError.LimitExceeded { resource, count, max } => resource == .Groups && count == 3u32 && max == 2u32, err => fail err }
+    assert r23
+}
+
+test "pipeline layouts canonicalize groups, push constants and aggregate limits" {
+    let lo = LayoutOptions {}
+    let g0 = build_bind_group_layout(0u32, [e_uniform(0u32, 0u32, "u", StageMask.fragment())], lo)?
+    let g1 = build_bind_group_layout(1u32, [e_sampler(1u32, 0u32, "s", StageMask.fragment())], lo)?
+    let p1 = build_pipeline_layout([g1.clone(), g0.clone()], 16u32, lo)?
+    let p2 = build_pipeline_layout([g0.clone(), g1.clone()], 16u32, lo)?
+    assert p1.groups.len() == 2u64 && p1.groups[0u64].group == 0u32 && p1.groups[1u64].group == 1u32
+    assert p1.push_constant_size == 16u32
+    assert same_key(p1.fingerprint, p2.fingerprint)
+    let p3 = build_pipeline_layout([g0.clone(), g1.clone()], 32u32, lo)?
+    assert !same_key(p1.fingerprint, p3.fingerprint)
+    let r_dup = try { let _ = build_pipeline_layout([g0.clone(), g0.clone()], 0u32, lo)?
+        false } catch { LayoutError.DuplicateGroup { group } => group == 0u32, err => fail err }
+    assert r_dup
+    let r_unaligned = try { let _ = build_pipeline_layout([], 3u32, lo)?
+        false } catch { LayoutError.PushConstantUnaligned { size } => size == 3u32, err => fail err }
+    assert r_unaligned
+    let opt_push = LayoutOptions { limits: LayoutLimits { max_push_constant_bytes: 8u32 } }
+    let r_push = try { let _ = build_pipeline_layout([], 12u32, opt_push)?
+        false } catch { LayoutError.LimitExceeded { resource, count, max } => resource == .PushConstants && count == 12u32 && max == 8u32, err => fail err }
+    assert r_push
+    let p8 = build_pipeline_layout([], 8u32, lo)?
+    assert p8.push_constant_size == 8u32 && p8.groups.len() == 0u64
+    let p0 = build_pipeline_layout([], 0u32, lo)?
+    assert p0.push_constant_size == 0u32
+
+    let opt_sb1 = LayoutOptions { limits: LayoutLimits { max_storage_buffers: 1u32 } }
+    let s0 = build_bind_group_layout(0u32, [e_storage_ro(0u32, 0u32, "s0", StageMask.fragment())], opt_sb1)?
+    let s1 = build_bind_group_layout(1u32, [e_storage_ro(1u32, 0u32, "s1", StageMask.fragment())], opt_sb1)?
+    let agg = try { let _ = build_pipeline_layout([s0, s1], 0u32, opt_sb1)?
+        false } catch { LayoutError.LimitExceeded { resource, count, max } => resource == .StorageBuffers && count == 2u32 && max == 1u32, err => fail err }
+    assert agg
+    let opt_b2 = LayoutOptions { limits: LayoutLimits { max_bindings_per_group: 2u32 } }
+    let b0 = build_bind_group_layout(0u32, [e_uniform(0u32, 0u32, "a", StageMask.fragment()), e_uniform(0u32, 1u32, "b", StageMask.fragment())], opt_b2)?
+    let b1 = build_bind_group_layout(1u32, [e_uniform(1u32, 0u32, "c", StageMask.fragment()), e_uniform(1u32, 1u32, "d", StageMask.fragment())], opt_b2)?
+    let per_group = build_pipeline_layout([b0, b1], 0u32, opt_b2)?
+    assert per_group.groups.len() == 2u64
+
+    let l_entries = pipeline_layout_from_entries([
+        e_uniform(1u32, 2u32, "b", StageMask.fragment()),
+        e_uniform(0u32, 1u32, "a", StageMask.fragment()),
+        e_uniform(0u32, 0u32, "z", StageMask.fragment()),
+    ], 4u32, lo)?
+    assert l_entries.groups.len() == 2u64 && l_entries.groups[0u64].group == 0u32
+    assert l_entries.groups[0u64].entries[0u64].binding == 0u32 && l_entries.groups[0u64].entries[1u64].binding == 1u32
+    assert l_entries.push_constant_size == 4u32
+    let l_dup_entries = try { let _ = pipeline_layout_from_entries([e_uniform(0u32, 0u32, "a", StageMask.fragment()), e_uniform(0u32, 0u32, "b", StageMask.fragment())], 0u32, lo)?
+        false } catch { LayoutError.DuplicateBinding { group, binding } => group == 0u32 && binding == 0u32, err => fail err }
+    assert l_dup_entries
+}
+
+test "stage merging rejects every stage conflict and compute layouts are compute-only" {
+    let lo = LayoutOptions {}
+    let v0 = e_uniform(0u32, 0u32, "frame", StageMask.vertex())
+    v0.min_binding_size = 64u64
+    let f0 = e_uniform(0u32, 0u32, "frame", StageMask.fragment())
+    f0.min_binding_size = 64u64
+    let v1 = e_sampled(1u32, 0u32, "tex", StageMask.vertex(), .Some(.Rgba8Unorm))
+    let f1 = e_sampled(1u32, 0u32, "tex", StageMask.fragment(), .Some(.Rgba8Unorm))
+    let f2 = e_storage_rw(2u32, 0u32, "out", StageMask.fragment())
+    f2.struct_stride = 16u64
+    f2.min_binding_size = 32u64
+    let merged = merge_stage_layouts([v0, v1], [f0, f1, f2], lo)?
+    assert merged.groups.len() == 3u64
+    assert merged.groups[0u64].entries[0u64].stages.contains(StageMask.vertex())
+    assert merged.groups[0u64].entries[0u64].stages.contains(StageMask.fragment())
+    assert merged.groups[0u64].entries[0u64].stages.stage_count() == 2u32
+    assert merged.groups[1u64].entries[0u64].stages.stage_count() == 2u32
+    assert merged.groups[2u64].entries[0u64].stages == StageMask.fragment()
+
+    let push = merge_stage_layouts_with_push([e_uniform(0u32, 0u32, "u", StageMask.vertex())], [], 8u32, lo)?
+    assert push.push_constant_size == 8u32 && push.groups.len() == 1u64
+    let push_bad = try { let _ = merge_stage_layouts_with_push([], [], 5u32, lo)?
+        false } catch { LayoutError.PushConstantUnaligned { size } => size == 5u32, err => fail err }
+    assert push_bad
+
+    let ck_v = e_uniform(0u32, 0u32, "x", StageMask.vertex())
+    let ck_f = e_storage_ro(0u32, 0u32, "x", StageMask.fragment())
+    let ck = try { let _ = merge_stage_layouts([ck_v], [ck_f], lo)?
+        false } catch { LayoutError.StageConflict { what, .. } => what == .Kind, err => fail err }
+    assert ck
+    let cf_v = e_sampled(0u32, 0u32, "t", StageMask.vertex(), .Some(.Rgba8Unorm))
+    let cf_f = e_sampled(0u32, 0u32, "t", StageMask.fragment(), .Some(.Rgba32Float))
+    let cf = try { let _ = merge_stage_layouts([cf_v], [cf_f], lo)?
+        false } catch { LayoutError.StageConflict { what, .. } => what == .Format, err => fail err }
+    assert cf
+    let cs_v = e_storage_ro(0u32, 0u32, "s", StageMask.vertex())
+    cs_v.struct_stride = 16u64
+    cs_v.min_binding_size = 32u64
+    let cs_f = e_storage_ro(0u32, 0u32, "s", StageMask.fragment())
+    cs_f.struct_stride = 32u64
+    cs_f.min_binding_size = 32u64
+    let cs = try { let _ = merge_stage_layouts([cs_v], [cs_f], lo)?
+        false } catch { LayoutError.StageConflict { what, .. } => what == .Stride, err => fail err }
+    assert cs
+    let cb_v = e_uniform(0u32, 0u32, "u", StageMask.vertex())
+    cb_v.min_binding_size = 64u64
+    let cb_f = e_uniform(0u32, 0u32, "u", StageMask.fragment())
+    cb_f.min_binding_size = 128u64
+    let cb = try { let _ = merge_stage_layouts([cb_v], [cb_f], lo)?
+        false } catch { LayoutError.StageConflict { what, .. } => what == .BindingSize, err => fail err }
+    assert cb
+    let cd_v = e_uniform(0u32, 0u32, "u", StageMask.vertex())
+    cd_v.has_dynamic_offset = true
+    let cd_f = e_uniform(0u32, 0u32, "u", StageMask.fragment())
+    let cd = try { let _ = merge_stage_layouts([cd_v], [cd_f], lo)?
+        false } catch { LayoutError.StageConflict { what, .. } => what == .DynamicOffset, err => fail err }
+    assert cd
+    let ca_v = e_storage_rw(0u32, 0u32, "r", StageMask.fragment())
+    ca_v.is_read = true
+    let ca_f = e_storage_rw(0u32, 0u32, "r", StageMask.fragment())
+    ca_f.is_read = false
+    let ca = try { let _ = merge_stage_layouts([ca_v], [ca_f], lo)?
+        false } catch { LayoutError.StageConflict { what, .. } => what == .Access, err => fail err }
+    assert ca
+    let cn_v = e_uniform(0u32, 0u32, "u", StageMask.vertex())
+    let cn_f = e_uniform(0u32, 0u32, "u", StageMask.fragment())
+    cn_f.array_count = 2u32
+    let cn = try { let _ = merge_stage_layouts([cn_v], [cn_f], lo)?
+        false } catch { LayoutError.StageConflict { what, .. } => what == .ArrayCount, err => fail err }
+    assert cn
+    let nm_v = e_uniform(0u32, 0u32, "b", StageMask.vertex())
+    let nm_f = e_uniform(0u32, 0u32, "a", StageMask.fragment())
+    let nm = try { let _ = merge_stage_layouts([nm_v], [nm_f], lo)?
+        false } catch { LayoutError.StageConflict { what, .. } => what == .Name, err => fail err }
+    assert nm
+    let dup_v = e_uniform(0u32, 0u32, "u", StageMask.vertex())
+    let dv = try { let _ = merge_stage_layouts([dup_v.clone(), dup_v.clone()], [], lo)?
+        false } catch { LayoutError.DuplicateBinding { binding, .. } => binding == 0u32, err => fail err }
+    assert dv
+    let dup_f = e_uniform(0u32, 0u32, "u", StageMask.fragment())
+    let df = try { let _ = merge_stage_layouts([], [dup_f.clone(), dup_f.clone()], lo)?
+        false } catch { LayoutError.DuplicateBinding { binding, .. } => binding == 0u32, err => fail err }
+    assert df
+
+    let c_empty = BindingEntry { group: 0u32, binding: 0u32, name: "c0", kind: .StorageBufferRo, stages: StageMask.compute(), is_read: true, is_write: false }
+    let c_blank = BindingEntry { group: 0u32, binding: 1u32, name: "c1", kind: .UniformBuffer, stages: StageMask.empty(), is_read: true, is_write: false }
+    let c_l = merge_compute_layout([c_empty, c_blank], 16u32, lo)?
+    assert c_l.push_constant_size == 16u32 && c_l.groups.len() == 1u64
+    assert c_l.groups[0u64].entries[0u64].stages == StageMask.compute()
+    assert c_l.groups[0u64].entries[1u64].stages == StageMask.compute()
+    let c_vs = e_uniform(0u32, 0u32, "v", StageMask.vertex())
+    let cm1 = try { let _ = merge_compute_layout([c_vs], 0u32, lo)?
+        false } catch { LayoutError.InvalidStageMask { .. } => true, err => fail err }
+    assert cm1
+    let c_fs = e_uniform(0u32, 0u32, "f", StageMask.fragment())
+    let cm2 = try { let _ = merge_compute_layout([c_fs], 0u32, lo)?
+        false } catch { LayoutError.InvalidStageMask { .. } => true, err => fail err }
+    assert cm2
+    let c_bad = e_uniform(0u32, 0u32, "b", StageMask { bits: 8u32 })
+    let cm3 = try { let _ = merge_compute_layout([c_bad], 0u32, lo)?
+        false } catch { LayoutError.InvalidStageMask { .. } => true, err => fail err }
+    assert cm3
+    let cm_dup = e_uniform(0u32, 0u32, "d", StageMask.compute())
+    let cm4 = try { let _ = merge_compute_layout([cm_dup.clone(), cm_dup.clone()], 0u32, lo)?
+        false } catch { LayoutError.DuplicateBinding { binding, .. } => binding == 0u32, err => fail err }
+    assert cm4
+}
+
+// ---------------------------------------------------------------------------
+// 4. Runtime bind group compatibility
+// ---------------------------------------------------------------------------
+
+test "runtime bind group compatibility checks kinds, ranges, offsets, strides and formats" {
+    let lo = LayoutOptions {}
+    let exp_u = e_uniform(0u32, 0u32, "u", StageMask.fragment())
+    exp_u.min_binding_size = 64u64
+    exp_u.has_dynamic_offset = true
+    let expected = build_bind_group_layout(0u32, [
+        exp_u,
+        e_storage_ro(0u32, 1u32, "s", StageMask.compute()),
+        e_sampled(0u32, 2u32, "t", StageMask.fragment(), .Some(.Rgba8Unorm)),
+        e_storage_tex(0u32, 3u32, "img", StageMask.compute(), .Rgba32Float, false),
+        BindingEntry { group: 0u32, binding: 4u32, name: "at", kind: .AtomicBufferU32, stages: StageMask.compute(), is_read: true, is_write: true },
+    ], lo)?
+    let actual_u = ActualBinding { group: 0u32, binding: 0u32, kind: .UniformBuffer, buffer_size: 64u64, offset: 0u64, stride: 0u64 }
+    let actual_s = ActualBinding { group: 0u32, binding: 1u32, kind: .StorageBufferRo, buffer_size: 32u64, offset: 16u64, stride: 0u64 }
+    let actual_t = ActualBinding { group: 0u32, binding: 2u32, kind: .SampledTexture2D, format: .Some(.Rgba8Unorm) }
+    let actual_i = ActualBinding { group: 0u32, binding: 3u32, kind: .StorageTexture2D, format: .Some(.Rgba32Float) }
+    let actual_a = ActualBinding { group: 0u32, binding: 4u32, kind: .AtomicBufferU32, buffer_size: 16u64, offset: 0u64 }
+    check_bind_group_compatible(expected, [actual_u, actual_s, actual_t, actual_i, actual_a], OffsetLimits {})?
+
+    let small = ActualBinding { group: 0u32, binding: 0u32, kind: .UniformBuffer, buffer_size: 32u64 }
+    let e1 = try { check_bind_group_compatible(expected, [small, actual_s, actual_t, actual_i, actual_a], OffsetLimits {})?
+        false } catch { BindError.BufferTooSmall { binding, size, min } => binding == 0u32 && size == 32u64 && min == 64u64, err => fail err }
+    assert e1
+    let mis_u = ActualBinding { group: 0u32, binding: 0u32, kind: .UniformBuffer, buffer_size: 512u64, offset: 128u64 }
+    let e2 = try { check_bind_group_compatible(expected, [mis_u, actual_s, actual_t, actual_i, actual_a], OffsetLimits {})?
+        false } catch { BindError.MisalignedOffset { offset, align, .. } => offset == 128u64 && align == 256u64, err => fail err }
+    assert e2
+    let mis_s = ActualBinding { group: 0u32, binding: 1u32, kind: .StorageBufferRo, buffer_size: 64u64, offset: 8u64 }
+    let e3 = try { check_bind_group_compatible(expected, [actual_u, mis_s, actual_t, actual_i, actual_a], OffsetLimits {})?
+        false } catch { BindError.MisalignedOffset { offset, align, .. } => offset == 8u64 && align == 16u64, err => fail err }
+    assert e3
+    check_bind_group_compatible(expected, [actual_u, mis_s, actual_t, actual_i, actual_a], OffsetLimits { storage_offset_align: 4u64 })?
+    let range = ActualBinding { group: 0u32, binding: 0u32, kind: .UniformBuffer, buffer_size: 256u64, offset: 256u64 }
+    let e4 = try { check_bind_group_compatible(expected, [range, actual_s, actual_t, actual_i, actual_a], OffsetLimits {})?
+        false } catch { BindError.RangeExceeded { offset, min, .. } => offset == 256u64 && min == 64u64, err => fail err }
+    assert e4
+    let wrong_kind = ActualBinding { group: 0u32, binding: 0u32, kind: .StorageBufferRo, buffer_size: 64u64 }
+    let e5 = try { check_bind_group_compatible(expected, [wrong_kind, actual_s, actual_t, actual_i, actual_a], OffsetLimits {})?
+        false } catch { BindError.WrongBindingKind { expected: ex, actual: ac, .. } => ex == .UniformBuffer && ac == .StorageBufferRo, err => fail err }
+    assert e5
+    let wrong_atomic = ActualBinding { group: 0u32, binding: 4u32, kind: .AtomicBufferI32, buffer_size: 16u64, offset: 0u64 }
+    let e5b = try { check_bind_group_compatible(expected, [actual_u, actual_s, actual_t, actual_i, wrong_atomic], OffsetLimits {})?
+        false } catch { BindError.WrongBindingKind { expected: ex, actual: ac, binding, .. } => binding == 4u32 && ex == .AtomicBufferU32 && ac == .AtomicBufferI32, err => fail err }
+    assert e5b
+    let e6 = try { check_bind_group_compatible(expected, [actual_u, actual_s, actual_i, actual_a], OffsetLimits {})?
+        false } catch { BindError.MissingBinding { binding, .. } => binding == 2u32, err => fail err }
+    assert e6
+    let extra = ActualBinding { group: 0u32, binding: 5u32, kind: .Sampler }
+    let e7 = try { check_bind_group_compatible(expected, [actual_u, actual_s, actual_t, actual_i, actual_a, extra], OffsetLimits {})?
+        false } catch { BindError.ExtraBinding { binding, .. } => binding == 5u32, err => fail err }
+    assert e7
+    let e8 = try { check_bind_group_compatible(expected, [actual_u, actual_u, actual_s, actual_t, actual_i, actual_a], OffsetLimits {})?
+        false } catch { BindError.DuplicateActualBinding { binding, .. } => binding == 0u32, err => fail err }
+    assert e8
+    let fmt_none = ActualBinding { group: 0u32, binding: 2u32, kind: .SampledTexture2D, format: .None }
+    let e9 = try { check_bind_group_compatible(expected, [actual_u, actual_s, fmt_none, actual_i, actual_a], OffsetLimits {})?
+        false } catch { BindError.FormatMismatch { binding, .. } => binding == 2u32, err => fail err }
+    assert e9
+    let fmt_wrong = ActualBinding { group: 0u32, binding: 3u32, kind: .StorageTexture2D, format: .Some(.Rgba16Float) }
+    let e10 = try { check_bind_group_compatible(expected, [actual_u, actual_s, actual_t, fmt_wrong, actual_a], OffsetLimits {})?
+        false } catch { BindError.FormatMismatch { binding, .. } => binding == 3u32, err => fail err }
+    assert e10
+    let free_fmt = build_bind_group_layout(0u32, [e_sampled(0u32, 0u32, "t", StageMask.fragment(), .None)], lo)?
+    check_bind_group_compatible(free_fmt, [ActualBinding { group: 0u32, binding: 0u32, kind: .SampledTexture2D, format: .Some(.Rgba16Float) }], OffsetLimits {})?
+    check_bind_group_compatible(free_fmt, [ActualBinding { group: 0u32, binding: 0u32, kind: .SampledTexture2D, format: .None }], OffsetLimits {})?
+
+    let strided = build_bind_group_layout(0u32, [e_storage_ro(0u32, 0u32, "s", StageMask.compute())], lo)?
+    check_bind_group_compatible(strided, [ActualBinding { group: 0u32, binding: 0u32, kind: .StorageBufferRo, buffer_size: 64u64, stride: 16u64 }], OffsetLimits {})?
+    let s_entry = e_storage_ro(0u32, 0u32, "s", StageMask.compute())
+    s_entry.struct_stride = 16u64
+    s_entry.min_binding_size = 32u64
+    let sl = build_bind_group_layout(0u32, [s_entry], lo)?
+    let bad_stride = ActualBinding { group: 0u32, binding: 0u32, kind: .StorageBufferRo, buffer_size: 64u64, stride: 8u64 }
+    let es2 = try { check_bind_group_compatible(sl, [bad_stride], OffsetLimits {})?
+        false } catch { BindError.StrideMismatch { stride, expected, .. } => stride == 8u64 && expected == 16u64, err => fail err }
+    assert es2
+    check_bind_group_compatible(sl, [ActualBinding { group: 0u32, binding: 0u32, kind: .StorageBufferRo, buffer_size: 64u64, stride: 32u64 }], OffsetLimits {})?
+
+    let arr_entry = e_storage_ro(0u32, 0u32, "arr", StageMask.compute())
+    arr_entry.min_binding_size = 16u64
+    arr_entry.struct_stride = 16u64
+    arr_entry.array_count = 4u32
+    let arr_layout = build_bind_group_layout(0u32, [arr_entry], lo)?
+    let arr_bad_range = ActualBinding { group: 0u32, binding: 0u32, kind: .StorageBufferRo, buffer_size: 48u64, stride: 16u64 }
+    let ea1 = try { check_bind_group_compatible(arr_layout, [arr_bad_range], OffsetLimits {})?
+        false } catch { BindError.RangeExceeded { binding, .. } => binding == 0u32, err => fail err }
+    assert ea1
+    check_bind_group_compatible(arr_layout, [ActualBinding { group: 0u32, binding: 0u32, kind: .StorageBufferRo, buffer_size: 64u64, stride: 16u64 }], OffsetLimits {})?
+    let arr_zero = ActualBinding { group: 0u32, binding: 0u32, kind: .StorageBufferRo, buffer_size: 256u64, stride: 0u64 }
+    let ea2 = try { check_bind_group_compatible(arr_layout, [arr_zero], OffsetLimits {})?
+        false } catch { BindError.StrideMismatch { binding, .. } => binding == 0u32, err => fail err }
+    assert ea2
+    let arr_mis = ActualBinding { group: 0u32, binding: 0u32, kind: .StorageBufferRo, buffer_size: 256u64, stride: 24u64 }
+    let ea3 = try { check_bind_group_compatible(arr_layout, [arr_mis], OffsetLimits {})?
+        false } catch { BindError.StrideMismatch { .. } => true, err => fail err }
+    assert ea3
+    let u_arr = e_uniform(0u32, 0u32, "ua", StageMask.compute())
+    u_arr.min_binding_size = 64u64
+    u_arr.struct_stride = 64u64
+    u_arr.array_count = 2u32
+    let u_layout = build_bind_group_layout(0u32, [u_arr], lo)?
+    let u_mis_stale = ActualBinding { group: 0u32, binding: 0u32, kind: .UniformBuffer, buffer_size: 512u64, offset: 0u64, stride: 64u64 }
+    let ea4 = try { check_bind_group_compatible(u_layout, [u_mis_stale], OffsetLimits {})?
+        false } catch { BindError.MisalignedOffset { offset, align, .. } => offset == 64u64 && align == 256u64, err => fail err }
+    assert ea4
+    check_bind_group_compatible(u_layout, [ActualBinding { group: 0u32, binding: 0u32, kind: .UniformBuffer, buffer_size: 512u64, offset: 0u64, stride: 256u64 }], OffsetLimits {})?
+}
+
+// ---------------------------------------------------------------------------
+// 5. Cross-backend slot mapping: Vulkan, Metal, WebGPU and D3D12
+// ---------------------------------------------------------------------------
+
+test "cross-backend mapping covers Vulkan, Metal, WebGPU and D3D12 registers" {
+    let lo = LayoutOptions {}
+    let kinds = all_resource_kinds()
+    for k in kinds {
+        let mk = metal_slot_kind_of(k)
+        let want_mk: MetalSlotKind = if k.is_buffer() { .Buffer } else if k.is_sampler() { .Sampler } else { .Texture }
+        assert mk == want_mk
+        let dk = d3d12_register_kind_of(k)
+        let want_dk: D3d12RegisterKind = if k == .UniformBuffer { .Cbv } else if k.is_sampler() { .Sampler } else if k.is_writable() { .Uav } else { .Srv }
+        assert dk == want_dk
+        let vk = descriptor_type_of(k, false)
+        let vkd = descriptor_type_of(k, true)
+        if k.is_uniform() {
+            assert vk == 6u32 && vkd == 8u32
+        } else if k.is_storage_buffer() || k.is_atomic() {
+            assert vk == 7u32 && vkd == 9u32
+        } else if k.is_storage_texture() {
+            assert vk == 3u32 && vkd == 3u32
+        } else if k.is_sampler() {
+            assert vk == 0u32 && vkd == 0u32
+        } else {
+            assert vk == 2u32 && vkd == 2u32
+        }
+    }
+    let mb_kind: MetalSlotKind = .Buffer
+    let mt_kind: MetalSlotKind = .Texture
+    let ms_kind: MetalSlotKind = .Sampler
+    assert mb_kind.code() == 0u32 && mt_kind.code() == 1u32 && ms_kind.code() == 2u32
+
+    let ud = e_uniform(0u32, 1u32, "udyn", StageMask.fragment())
+    ud.has_dynamic_offset = true
+    let g0 = build_bind_group_layout(0u32, [
+        e_uniform(0u32, 0u32, "ubo", StageMask.all()),
+        ud,
+        e_storage_ro(0u32, 2u32, "ro", StageMask.compute()),
+        e_sampled(0u32, 3u32, "tex", StageMask.fragment(), .Some(.Rgba8Unorm)),
+        e_storage_rw(0u32, 4u32, "rw", StageMask.fragment()),
+        e_storage_tex(0u32, 5u32, "img", StageMask.compute(), .Rgba32Float, false),
+        e_sampler(0u32, 6u32, "smp", StageMask.fragment()),
+        BindingEntry { group: 0u32, binding: 7u32, name: "at", kind: .AtomicBufferU32, stages: StageMask.compute(), is_read: true, is_write: true },
+    ], lo)?
+    let g1 = build_bind_group_layout(1u32, [
+        e_uniform(1u32, 0u32, "ubo1", StageMask.fragment()),
+        e_sampled(1u32, 1u32, "tex1", StageMask.fragment(), .Some(.Depth32Float)),
+        BindingEntry { group: 1u32, binding: 2u32, name: "csmp", kind: .ComparisonSampler, stages: StageMask.fragment(), is_read: true, is_write: false },
+        BindingEntry { group: 1u32, binding: 3u32, name: "depth", kind: .DepthTexture2D, stages: StageMask.fragment(), tex_format: .Some(.Depth32Float), is_read: true, is_write: false },
+    ], lo)?
+    let layout = build_pipeline_layout([g1, g0], 0u32, lo)?
+    let m = map_pipeline_layout_with_d3d12(layout, MetalLimits {}, D3d12Limits {})?
+    verify_mapping(m)?
+    assert m.bindings.len() == 12u64
+    let m_default = map_pipeline_layout(layout, MetalLimits {})?
+    verify_mapping(m_default)?
+    assert find_vulkan(m_default, 0u32, 3u32) == .Some(VulkanSlot { set: 0u32, binding: 3u32, descriptor_type: 2u32, descriptor_count: 1u32 })
+    assert find_metal(m_default, 0u32, 5u32) == .Some(MetalSlot { stage: StageMask.compute(), kind: .Texture, index: 1u32, array_count: 1u32 })
+    assert find_d3d12(m_default, 0u32, 7u32) == .Some(D3d12Slot { kind: .Uav, register: 2u32, space: 0u32 })
+
+    assert find_vulkan(m, 0u32, 0u32) == .Some(VulkanSlot { set: 0u32, binding: 0u32, descriptor_type: 6u32, descriptor_count: 1u32 })
+    assert find_vulkan(m, 0u32, 1u32) == .Some(VulkanSlot { set: 0u32, binding: 1u32, descriptor_type: 8u32, descriptor_count: 1u32 })
+    assert find_vulkan(m, 0u32, 2u32) == .Some(VulkanSlot { set: 0u32, binding: 2u32, descriptor_type: 7u32, descriptor_count: 1u32 })
+    assert find_vulkan(m, 0u32, 3u32) == .Some(VulkanSlot { set: 0u32, binding: 3u32, descriptor_type: 2u32, descriptor_count: 1u32 })
+    assert find_vulkan(m, 0u32, 4u32) == .Some(VulkanSlot { set: 0u32, binding: 4u32, descriptor_type: 7u32, descriptor_count: 1u32 })
+    assert find_vulkan(m, 0u32, 5u32) == .Some(VulkanSlot { set: 0u32, binding: 5u32, descriptor_type: 3u32, descriptor_count: 1u32 })
+    assert find_vulkan(m, 0u32, 6u32) == .Some(VulkanSlot { set: 0u32, binding: 6u32, descriptor_type: 0u32, descriptor_count: 1u32 })
+    assert find_vulkan(m, 0u32, 7u32) == .Some(VulkanSlot { set: 0u32, binding: 7u32, descriptor_type: 7u32, descriptor_count: 1u32 })
+    assert find_vulkan(m, 1u32, 0u32) == .Some(VulkanSlot { set: 1u32, binding: 0u32, descriptor_type: 6u32, descriptor_count: 1u32 })
+    assert find_vulkan(m, 1u32, 1u32) == .Some(VulkanSlot { set: 1u32, binding: 1u32, descriptor_type: 2u32, descriptor_count: 1u32 })
+    assert find_vulkan(m, 1u32, 2u32) == .Some(VulkanSlot { set: 1u32, binding: 2u32, descriptor_type: 0u32, descriptor_count: 1u32 })
+    assert find_vulkan(m, 9u32, 9u32) == .None
+
+    assert find_metal(m, 0u32, 0u32) == .Some(MetalSlot { stage: StageMask.all(), kind: .Buffer, index: 0u32, array_count: 1u32 })
+    assert find_metal(m, 0u32, 1u32) == .Some(MetalSlot { stage: StageMask.fragment(), kind: .Buffer, index: 1u32, array_count: 1u32 })
+    assert find_metal(m, 0u32, 2u32) == .Some(MetalSlot { stage: StageMask.compute(), kind: .Buffer, index: 2u32, array_count: 1u32 })
+    assert find_metal(m, 0u32, 3u32) == .Some(MetalSlot { stage: StageMask.fragment(), kind: .Texture, index: 0u32, array_count: 1u32 })
+    assert find_metal(m, 0u32, 4u32) == .Some(MetalSlot { stage: StageMask.fragment(), kind: .Buffer, index: 3u32, array_count: 1u32 })
+    assert find_metal(m, 0u32, 5u32) == .Some(MetalSlot { stage: StageMask.compute(), kind: .Texture, index: 1u32, array_count: 1u32 })
+    assert find_metal(m, 0u32, 6u32) == .Some(MetalSlot { stage: StageMask.fragment(), kind: .Sampler, index: 0u32, array_count: 1u32 })
+    assert find_metal(m, 0u32, 7u32) == .Some(MetalSlot { stage: StageMask.compute(), kind: .Buffer, index: 4u32, array_count: 1u32 })
+    assert find_metal(m, 1u32, 0u32) == .Some(MetalSlot { stage: StageMask.fragment(), kind: .Buffer, index: 5u32, array_count: 1u32 })
+    assert find_metal(m, 1u32, 1u32) == .Some(MetalSlot { stage: StageMask.fragment(), kind: .Texture, index: 2u32, array_count: 1u32 })
+    assert find_metal(m, 1u32, 2u32) == .Some(MetalSlot { stage: StageMask.fragment(), kind: .Sampler, index: 1u32, array_count: 1u32 })
+    assert find_metal(m, 1u32, 3u32) == .Some(MetalSlot { stage: StageMask.fragment(), kind: .Texture, index: 3u32, array_count: 1u32 })
+    assert find_metal(m, 9u32, 9u32) == .None
+
+    assert find_webgpu(m, 0u32, 5u32) == .Some(WebGpuSlot { group: 0u32, binding: 5u32 })
+    assert find_webgpu(m, 1u32, 3u32) == .Some(WebGpuSlot { group: 1u32, binding: 3u32 })
+    assert find_webgpu(m, 9u32, 9u32) == .None
+
+    assert find_d3d12(m, 0u32, 0u32) == .Some(D3d12Slot { kind: .Cbv, register: 0u32, space: 0u32 })
+    assert find_d3d12(m, 0u32, 1u32) == .Some(D3d12Slot { kind: .Cbv, register: 1u32, space: 0u32 })
+    assert find_d3d12(m, 0u32, 2u32) == .Some(D3d12Slot { kind: .Srv, register: 0u32, space: 0u32 })
+    assert find_d3d12(m, 0u32, 3u32) == .Some(D3d12Slot { kind: .Srv, register: 1u32, space: 0u32 })
+    assert find_d3d12(m, 0u32, 4u32) == .Some(D3d12Slot { kind: .Uav, register: 0u32, space: 0u32 })
+    assert find_d3d12(m, 0u32, 5u32) == .Some(D3d12Slot { kind: .Uav, register: 1u32, space: 0u32 })
+    assert find_d3d12(m, 0u32, 6u32) == .Some(D3d12Slot { kind: .Sampler, register: 0u32, space: 0u32 })
+    assert find_d3d12(m, 0u32, 7u32) == .Some(D3d12Slot { kind: .Uav, register: 2u32, space: 0u32 })
+    assert find_d3d12(m, 1u32, 0u32) == .Some(D3d12Slot { kind: .Cbv, register: 0u32, space: 1u32 })
+    assert find_d3d12(m, 1u32, 1u32) == .Some(D3d12Slot { kind: .Srv, register: 0u32, space: 1u32 })
+    assert find_d3d12(m, 1u32, 2u32) == .Some(D3d12Slot { kind: .Sampler, register: 0u32, space: 1u32 })
+    assert find_d3d12(m, 1u32, 3u32) == .Some(D3d12Slot { kind: .Srv, register: 1u32, space: 1u32 })
+    assert find_d3d12(m, 9u32, 9u32) == .None
+
+    match find_by_name(m, "img") {
+        .Some(b) => assert b.group == 0u32 && b.binding == 5u32 && b.kind == .StorageTexture2D && b.d3d12.kind == .Uav && b.d3d12.register == 1u32
+        .None => assert false
+    }
+    assert find_by_name(m, "missing").is_none() && find_by_name(m, "").is_none()
+
+    let ta = e_sampled(0u32, 0u32, "ta", StageMask.compute(), .None)
+    ta.array_count = 2u32
+    let tb = e_sampled(0u32, 1u32, "tb", StageMask.compute(), .None)
+    let arr_layout = pipeline_layout_from_entries([ta, tb], 0u32, lo)?
+    let ma = map_pipeline_layout(arr_layout, MetalLimits {})?
+    verify_mapping(ma)?
+    assert find_vulkan(ma, 0u32, 0u32) == .Some(VulkanSlot { set: 0u32, binding: 0u32, descriptor_type: 2u32, descriptor_count: 2u32 })
+    assert find_metal(ma, 0u32, 0u32) == .Some(MetalSlot { stage: StageMask.compute(), kind: .Texture, index: 0u32, array_count: 2u32 })
+    assert find_metal(ma, 0u32, 1u32) == .Some(MetalSlot { stage: StageMask.compute(), kind: .Texture, index: 2u32, array_count: 1u32 })
+    assert find_d3d12(ma, 0u32, 0u32) == .Some(D3d12Slot { kind: .Srv, register: 0u32, space: 0u32 })
+    assert find_d3d12(ma, 0u32, 1u32) == .Some(D3d12Slot { kind: .Srv, register: 2u32, space: 0u32 })
+
+    let ubo2 = pipeline_layout_from_entries([e_uniform(0u32, 0u32, "a", StageMask.fragment()), e_uniform(0u32, 1u32, "b", StageMask.fragment())], 0u32, lo)?
+    let dlim_cbv = try { let _ = map_pipeline_layout_with_d3d12(ubo2, MetalLimits {}, D3d12Limits { max_cbv_per_space: 1u32 })?
+        false } catch { MapError.D3d12LimitExceeded { kind, space, register, count, max } => kind == .Cbv && space == 0u32 && register == 1u32 && count == 1u32 && max == 1u32, err => fail err }
+    assert dlim_cbv
+    let srv2 = pipeline_layout_from_entries([e_sampled(0u32, 0u32, "a", StageMask.fragment(), .None), e_sampled(0u32, 1u32, "b", StageMask.fragment(), .None)], 0u32, lo)?
+    let dlim_srv = try { let _ = map_pipeline_layout_with_d3d12(srv2, MetalLimits {}, D3d12Limits { max_srv_per_space: 1u32 })?
+        false } catch { MapError.D3d12LimitExceeded { kind, space, register, count, max } => kind == .Srv && space == 0u32 && register == 1u32 && count == 1u32 && max == 1u32, err => fail err }
+    assert dlim_srv
+    let uav_a = e_storage_rw(0u32, 0u32, "uav", StageMask.compute())
+    uav_a.array_count = 2u32
+    let uav_layout = pipeline_layout_from_entries([uav_a], 0u32, lo)?
+    let dlim_uav = try { let _ = map_pipeline_layout_with_d3d12(uav_layout, MetalLimits {}, D3d12Limits { max_uav_per_space: 1u32 })?
+        false } catch { MapError.D3d12LimitExceeded { kind, space, register, count, max } => kind == .Uav && space == 0u32 && register == 0u32 && count == 2u32 && max == 1u32, err => fail err }
+    assert dlim_uav
+    let smp2 = pipeline_layout_from_entries([e_sampler(0u32, 0u32, "a", StageMask.fragment()), e_sampler(0u32, 1u32, "b", StageMask.fragment())], 0u32, lo)?
+    let dlim_smp = try { let _ = map_pipeline_layout_with_d3d12(smp2, MetalLimits {}, D3d12Limits { max_samplers_per_space: 1u32 })?
+        false } catch { MapError.D3d12LimitExceeded { kind, space, register, count, max } => kind == .Sampler && space == 0u32 && register == 1u32 && count == 1u32 && max == 1u32, err => fail err }
+    assert dlim_smp
+    let two_spaces = pipeline_layout_from_entries([e_uniform(0u32, 0u32, "a", StageMask.fragment()), e_uniform(1u32, 0u32, "b", StageMask.fragment())], 0u32, lo)?
+    let dlim_space = try { let _ = map_pipeline_layout_with_d3d12(two_spaces, MetalLimits {}, D3d12Limits { max_spaces: 1u32 })?
+        false } catch { MapError.D3d12SpaceLimitExceeded { space, max } => space == 1u32 && max == 1u32, err => fail err }
+    assert dlim_space
+
+    let gv = build_bind_group_layout(0u32, [e_uniform(0u32, 0u32, "vx", StageMask.vertex())], lo)?
+    let gf = build_bind_group_layout(1u32, [e_storage_ro(1u32, 0u32, "fs", StageMask.fragment())], lo)?
+    let vb_layout = build_pipeline_layout([gv, gf], 0u32, lo)?
+    let m_reserved = map_pipeline_layout(vb_layout, MetalLimits { reserved_vertex_buffers: 8u32 })?
+    verify_mapping(m_reserved)?
+    assert find_metal(m_reserved, 0u32, 0u32) == .Some(MetalSlot { stage: StageMask.vertex(), kind: .Buffer, index: 8u32, array_count: 1u32 })
+    assert find_metal(m_reserved, 1u32, 0u32) == .Some(MetalSlot { stage: StageMask.fragment(), kind: .Buffer, index: 9u32, array_count: 1u32 })
+    let frag_only = pipeline_layout_from_entries([e_uniform(0u32, 0u32, "f0", StageMask.fragment())], 0u32, lo)?
+    let m_frag = map_pipeline_layout(frag_only, MetalLimits { reserved_vertex_buffers: 8u32 })?
+    assert find_metal(m_frag, 0u32, 0u32) == .Some(MetalSlot { stage: StageMask.fragment(), kind: .Buffer, index: 0u32, array_count: 1u32 })
+    let m_base6 = map_pipeline_layout(vb_layout, MetalLimits { buffer_base: 6u32, reserved_vertex_buffers: 4u32 })?
+    assert find_metal(m_base6, 0u32, 0u32) == .Some(MetalSlot { stage: StageMask.vertex(), kind: .Buffer, index: 6u32, array_count: 1u32 })
+    let m_bad_reserved = try { let _ = map_pipeline_layout(frag_only, MetalLimits { reserved_vertex_buffers: 64u32 })?
+        false } catch { MetalError.BufferLimitExceeded { base, count, max } => base == 64u32 && count == 0u32 && max == 31u32, err => fail err }
+    assert m_bad_reserved
+
+    let wide = LayoutOptions { limits: LayoutLimits { max_bindings_per_group: 32u32, max_uniform_buffers: 32u32 } }
+    let entries32: Vec<BindingEntry> = []
+    for i in 0..32u64 { entries32.push(e_uniform(0u32, i.to_u32(), "u${i}", StageMask.fragment())) }
+    let g32 = build_bind_group_layout(0u32, entries32, wide)?
+    let l32 = build_pipeline_layout([g32], 0u32, wide)?
+    let r32 = try { let _ = map_pipeline_layout(l32, MetalLimits {})?
+        false } catch { MetalError.BufferLimitExceeded { base, count, max } => base == 0u32 && count == 32u32 && max == 31u32, err => fail err }
+    assert r32
+    let entries31: Vec<BindingEntry> = []
+    for i in 0..31u64 { entries31.push(e_uniform(0u32, i.to_u32(), "u${i}", StageMask.fragment())) }
+    let g31 = build_bind_group_layout(0u32, entries31, wide)?
+    let l31 = build_pipeline_layout([g31], 0u32, wide)?
+    let m31 = map_pipeline_layout_with_d3d12(l31, MetalLimits {}, D3d12Limits { max_cbv_per_space: 32u32 })?
+    verify_mapping(m31)?
+    assert find_metal(m31, 0u32, 30u32) == .Some(MetalSlot { stage: StageMask.fragment(), kind: .Buffer, index: 30u32, array_count: 1u32 })
+    let r31b = try { let _ = map_pipeline_layout(l31, MetalLimits { buffer_base: 1u32 })?
+        false } catch { MetalError.BufferLimitExceeded { base, count, max } => base == 1u32 && count == 31u32 && max == 31u32, err => fail err }
+    assert r31b
+
+    let tex3 = pipeline_layout_from_entries([e_sampled(0u32, 0u32, "a", StageMask.fragment(), .None), e_sampled(0u32, 1u32, "b", StageMask.fragment(), .None), e_sampled(0u32, 2u32, "c", StageMask.fragment(), .None)], 0u32, lo)?
+    let rt1 = try { let _ = map_pipeline_layout(tex3, MetalLimits { max_textures: 2u32 })?
+        false } catch { MetalError.TextureLimitExceeded { base, count, max } => base == 0u32 && count == 3u32 && max == 2u32, err => fail err }
+    assert rt1
+    let rt2 = try { let _ = map_pipeline_layout(tex3, MetalLimits { texture_base: 126u32, max_textures: 128u32 })?
+        false } catch { MetalError.TextureLimitExceeded { base, count, max } => base == 126u32 && count == 3u32 && max == 128u32, err => fail err }
+    assert rt2
+    let lsamp = pipeline_layout_from_entries([e_sampler(0u32, 0u32, "a", StageMask.fragment()), e_sampler(0u32, 1u32, "b", StageMask.fragment())], 0u32, lo)?
+    let rs1 = try { let _ = map_pipeline_layout(lsamp, MetalLimits { max_samplers: 1u32 })?
+        false } catch { MetalError.SamplerLimitExceeded { base, count, max } => base == 0u32 && count == 2u32 && max == 1u32, err => fail err }
+    assert rs1
+    let ms_base = map_pipeline_layout(lsamp, MetalLimits { sampler_base: 4u32 })?
+    assert find_metal(ms_base, 0u32, 1u32) == .Some(MetalSlot { stage: StageMask.fragment(), kind: .Sampler, index: 5u32, array_count: 1u32 })
+}
+
+test "verify_mapping rejects collisions, duplicates, unsorted and invalid slots" {
+    let lo = LayoutOptions {}
+    let ud = e_uniform(0u32, 1u32, "udyn", StageMask.fragment())
+    ud.has_dynamic_offset = true
+    let g0 = build_bind_group_layout(0u32, [
+        e_uniform(0u32, 0u32, "ubo", StageMask.all()),
+        ud,
+        e_storage_ro(0u32, 2u32, "ro", StageMask.compute()),
+        e_storage_rw(0u32, 4u32, "rw", StageMask.fragment()),
+    ], lo)?
+    let layout = build_pipeline_layout([g0], 0u32, lo)?
+    let m = map_pipeline_layout(layout, MetalLimits {})?
+    verify_mapping(m)?
+    assert m.bindings.len() == 4u64
+    let a = m.bindings[0u64].clone()
+    let c = m.bindings[1u64].clone()
+    let b = m.bindings[2u64].clone()
+    let d = m.bindings[3u64].clone()
+
+    let col_m = b.clone()
+    col_m.metal = MetalSlot { stage: col_m.stages, kind: .Buffer, index: 0u32, array_count: 1u32 }
+    let metal_bad: Vec<MappedBinding> = [a.clone(), col_m]
+    let r1 = try { verify_mapping(SlotMapping { bindings: move metal_bad })?
+        false } catch { MapError.MetalCollision { kind, index } => kind == .Buffer && index == 0u32, err => fail err }
+    assert r1
+
+    let col_v = d.clone()
+    col_v.vulkan = VulkanSlot { set: 0u32, binding: 0u32, descriptor_type: 7u32, descriptor_count: 1u32 }
+    let vk_bad: Vec<MappedBinding> = [a.clone(), col_v]
+    let r2 = try { verify_mapping(SlotMapping { bindings: move vk_bad })?
+        false } catch { MapError.VulkanCollision { set, binding } => set == 0u32 && binding == 0u32, err => fail err }
+    assert r2
+
+    let col_w = d.clone()
+    col_w.webgpu = WebGpuSlot { group: 0u32, binding: 0u32 }
+    let wg_bad: Vec<MappedBinding> = [a.clone(), col_w]
+    let r3 = try { verify_mapping(SlotMapping { bindings: move wg_bad })?
+        false } catch { MapError.WebGpuCollision { group, binding } => group == 0u32 && binding == 0u32, err => fail err }
+    assert r3
+
+    let col_d = c.clone()
+    col_d.d3d12 = D3d12Slot { kind: .Cbv, register: 0u32, space: 0u32 }
+    let d3_bad: Vec<MappedBinding> = [a.clone(), col_d]
+    let r4 = try { verify_mapping(SlotMapping { bindings: move d3_bad })?
+        false } catch { MapError.DuplicateD3d12Slot { kind, register, space } => kind == .Cbv && register == 0u32 && space == 0u32, err => fail err }
+    assert r4
+
+    let dup_coord = c.clone()
+    dup_coord.binding = 0u32
+    dup_coord.vulkan = VulkanSlot { set: 0u32, binding: 0u32, descriptor_type: 8u32, descriptor_count: 1u32 }
+    dup_coord.webgpu = WebGpuSlot { group: 0u32, binding: 0u32 }
+    let coord_bad: Vec<MappedBinding> = [a.clone(), dup_coord]
+    let r5 = try { verify_mapping(SlotMapping { bindings: move coord_bad })?
+        false } catch { MapError.DuplicateCoordinate { group, binding } => group == 0u32 && binding == 0u32, err => fail err }
+    assert r5
+
+    let unsorted: Vec<MappedBinding> = [c.clone(), a.clone()]
+    let r6 = try { verify_mapping(SlotMapping { bindings: move unsorted })?
+        false } catch { MapError.UnsortedMapping {} => true, err => fail err }
+    assert r6
+
+    let dup_name = b.clone()
+    dup_name.name = "ubo"
+    let name_bad: Vec<MappedBinding> = [a.clone(), dup_name]
+    let r7 = try { verify_mapping(SlotMapping { bindings: move name_bad })?
+        false } catch { MapError.DuplicateName { name } => name == "ubo", err => fail err }
+    assert r7
+
+    let bad_slot = a.clone()
+    bad_slot.vulkan = VulkanSlot { set: 0u32, binding: 1u32, descriptor_type: 6u32, descriptor_count: 1u32 }
+    let slot_bad: Vec<MappedBinding> = [bad_slot]
+    let r8 = try { verify_mapping(SlotMapping { bindings: move slot_bad })?
+        false } catch { MapError.InvalidSlot { group, binding } => group == 0u32 && binding == 0u32, err => fail err }
+    assert r8
+    let bad_d3 = a.clone()
+    bad_d3.d3d12 = D3d12Slot { kind: .Srv, register: 0u32, space: 0u32 }
+    let d3slot_bad: Vec<MappedBinding> = [bad_d3]
+    let r9 = try { verify_mapping(SlotMapping { bindings: move d3slot_bad })?
+        false } catch { MapError.InvalidSlot { .. } => true, err => fail err }
+    assert r9
+    let bad_stage = a.clone()
+    bad_stage.stages = StageMask.empty()
+    let stage_bad: Vec<MappedBinding> = [bad_stage]
+    let r10 = try { verify_mapping(SlotMapping { bindings: move stage_bad })?
+        false } catch { MapError.InvalidSlot { .. } => true, err => fail err }
+    assert r10
+
+    let bad_count = a.clone()
+    bad_count.array_count = 2u32
+    let count_bad: Vec<MappedBinding> = [bad_count]
+    let r11 = try { verify_mapping(SlotMapping { bindings: move count_bad })?
+        false } catch { MapError.InvalidArrayCount { binding, .. } => binding == 0u32, err => fail err }
+    assert r11
+
+    let bad_idx = a.clone()
+    bad_idx.metal = MetalSlot { stage: bad_idx.stages, kind: .Buffer, index: 200u32, array_count: 1u32 }
+    let idx_bad: Vec<MappedBinding> = [bad_idx]
+    let r12 = try { verify_mapping(SlotMapping { bindings: move idx_bad })?
+        false } catch { MapError.MetalIndexOutOfRange { kind, index, max } => kind == .Buffer && index == 200u32 && max == 30u32, err => fail err }
+    assert r12
+    let span_bad = a.clone()
+    span_bad.kind = .SampledTexture2D
+    span_bad.array_count = 2u32
+    span_bad.vulkan = VulkanSlot { set: 0u32, binding: 0u32, descriptor_type: 2u32, descriptor_count: 2u32 }
+    span_bad.metal = MetalSlot { stage: span_bad.stages, kind: .Texture, index: 127u32, array_count: 2u32 }
+    span_bad.webgpu = WebGpuSlot { group: 0u32, binding: 0u32 }
+    span_bad.d3d12 = D3d12Slot { kind: .Srv, register: 0u32, space: 0u32 }
+    let span_entries: Vec<MappedBinding> = [span_bad]
+    let r13 = try { verify_mapping(SlotMapping { bindings: move span_entries })?
+        false } catch { MapError.MetalIndexOutOfRange { kind, index, max } => kind == .Texture && index == 127u32 && max == 127u32, err => fail err }
+    assert r13
+}
+
+// ---------------------------------------------------------------------------
+// 6. SPIR-V binary parser and validator
+// ---------------------------------------------------------------------------
+
+test "SPIR-V compute and raster modules extract exact metadata and descriptor kinds" {
+    let cbytes = spv_reflect_compute()
+    let info = parse_spirv(cbytes.view_of())?
+    assert info.version == 0x0001_0300u32 && info.version_major == 1u32 && info.version_minor == 3u32
+    assert info.bound == 48u32 && info.instruction_count == 50u64
+    assert info.entry_points.len() == 1u64
+    let ep = info.entry_points[0u64]
+    assert ep.execution_model == 5u32 && ep.stage == .Some(StageMask.compute())
+    assert ep.id == 20u32 && ep.name == "main" && ep.has_local_size
+    assert ep.local_size[0u64] == 8u32 && ep.local_size[1u64] == 4u32 && ep.local_size[2u64] == 1u32
+    assert info.local_size_for(20u32) == .Some([8u32, 4u32, 1u32]) && info.local_size_for(21u32) == .None
+    match info.entry("main") {
+        .Some(e) => assert e.id == 20u32 && e.execution_model == 5u32 && e.has_local_size && e.local_size[0u64] == 8u32
+        .None => assert false
+    }
+    assert info.entry("missing").is_none()
+    assert info.has_push_constants && info.push_constant_var_id == 26u32 && info.has_no_contraction
+    assert info.bindings.len() == 8u64
+
+    match info.binding_for(0u32, 0u32) {
+        .Some(b) => assert b.var_id == 4u32 && b.kind == .UniformBuffer && !b.non_writable
+        .None => assert false
+    }
+    match info.binding_for(0u32, 1u32) {
+        .Some(b) => assert b.var_id == 7u32 && b.kind == .StorageBufferReadOnly && b.non_writable
+        .None => assert false
+    }
+    match info.binding_for(0u32, 2u32) {
+        .Some(b) => assert b.var_id == 10u32 && b.kind == .StorageBuffer && !b.non_writable
+        .None => assert false
+    }
+    match info.binding_for(0u32, 3u32) {
+        .Some(b) => assert b.var_id == 13u32 && b.kind == .SampledImage && !b.non_writable
+        .None => assert false
+    }
+    match info.binding_for(0u32, 4u32) {
+        .Some(b) => assert b.var_id == 16u32 && b.kind == .StorageImage
+        .None => assert false
+    }
+    match info.binding_for(0u32, 5u32) {
+        .Some(b) => assert b.var_id == 19u32 && b.kind == .Sampler
+        .None => assert false
+    }
+    match info.binding_for(0u32, 6u32) {
+        .Some(b) => assert b.var_id == 23u32 && b.kind == .CombinedImageSampler
+        .None => assert false
+    }
+    match info.binding_for(1u32, 0u32) {
+        .Some(b) => assert b.var_id == 30u32 && b.kind == .SampledImage
+        .None => assert false
+    }
+    assert info.binding_for(9u32, 9u32).is_none()
+    validate_spirv_module(cbytes.view_of(), "main", StageMask.compute(), .Some([8u32, 4u32, 1u32]))?
+    let mod_c = ShaderModule.from_spirv(cbytes.view_of(), "main", StageMask.compute(), [8u32, 4u32, 1u32])?
+    mod_c.validate()?
+    assert mod_c.format == .Spirv && mod_c.entry == "main" && mod_c.stage == StageMask.compute() && mod_c.bytes.len() == cbytes.len()
+    assert same_key(mod_c.digest(), gpu.CacheKey.hash_bytes(cbytes.view_of()))
+
+    let vbytes = spv_vertex()
+    let vinfo = parse_spirv(vbytes.view_of())?
+    assert vinfo.entry_points.len() == 1u64 && vinfo.instruction_count == 11u64
+    let vep = vinfo.entry_points[0u64]
+    assert vep.execution_model == 0u32 && vep.stage == .Some(StageMask.vertex()) && vep.name == "vs_main" && !vep.has_local_size
+    assert vinfo.bindings.len() == 2u64
+    match vinfo.binding_for(0u32, 0u32) {
+        .Some(b) => assert b.var_id == 6u32 && b.kind == .UniformBuffer
+        .None => assert false
+    }
+    match vinfo.binding_for(0u32, 1u32) {
+        .Some(b) => assert b.var_id == 9u32 && b.kind == .SampledImage
+        .None => assert false
+    }
+    validate_spirv_module(vbytes.view_of(), "vs_main", StageMask.vertex(), .None)?
+    let mod_v = ShaderModule.from_spirv(vbytes.view_of(), "vs_main", StageMask.vertex(), [1u32, 1u32, 1u32])?
+    mod_v.validate()?
+    assert mod_v.stage == StageMask.vertex()
+
+    let fbytes = spv_fragment()
+    let finfo = parse_spirv(fbytes.view_of())?
+    assert finfo.entry_points.len() == 1u64 && finfo.instruction_count == 1u64
+    assert finfo.entry_points[0u64].execution_model == 4u32 && finfo.entry_points[0u64].name == "fs_main"
+    assert finfo.entry_points[0u64].stage == .Some(StageMask.fragment())
+    validate_spirv_module(fbytes.view_of(), "fs_main", StageMask.fragment(), .None)?
+
+    let lsid = spv_compute_local_size_id()
+    let linfo = parse_spirv(lsid.view_of())?
+    assert linfo.version_minor == 3u32 && linfo.local_size_for(1u32) == .Some([8u32, 4u32, 1u32])
+    validate_spirv_module(lsid.view_of(), "main", StageMask.compute(), .Some([8u32, 4u32, 1u32]))?
+
+    let m_stage = try { let _ = validate_spirv_module(cbytes.view_of(), "main", StageMask.vertex(), .None)?
+        false } catch { ModuleError.StageMismatch { expected, actual } => expected == 0u32 && actual == 5u32, err => fail err }
+    assert m_stage
+    let v_stage = try { let _ = validate_spirv_module(vbytes.view_of(), "vs_main", StageMask.compute(), .None)?
+        false } catch { ModuleError.StageMismatch { expected, actual } => expected == 5u32 && actual == 0u32, err => fail err }
+    assert v_stage
+    let m_missing = try { let _ = validate_spirv_module(cbytes.view_of(), "nope", StageMask.compute(), .None)?
+        false } catch { ModuleError.EntryPointMissing { name } => name == "nope", err => fail err }
+    assert m_missing
+    let m_wg = try { let _ = validate_spirv_module(cbytes.view_of(), "main", StageMask.compute(), .Some([32u32, 1u32, 1u32]))?
+        false } catch { ModuleError.WorkgroupMismatch { expected_x, expected_y, expected_z, actual_x, actual_y, actual_z } => expected_x == 32u32 && expected_y == 1u32 && expected_z == 1u32 && actual_x == 8u32 && actual_y == 4u32 && actual_z == 1u32, err => fail err }
+    assert m_wg
+
+    let nolocal = spv_compute_no_local_size()
+    let m_nolocal = try { let _ = validate_spirv_module(nolocal.view_of(), "main", StageMask.compute(), .None)?
+        false } catch { ModuleError.MissingLocalSize { entry_id } => entry_id == 1u32, err => fail err }
+    assert m_nolocal
+    let bad_wg = spv_compute_local_size(0u32, 1u32, 1u32)
+    let m_wg0 = try { let _ = validate_spirv_module(bad_wg.view_of(), "main", StageMask.compute(), .None)?
+        false } catch { ModuleError.InvalidWorkgroup { x, y, z } => x == 0u32 && y == 1u32 && z == 1u32, err => fail err }
+    assert m_wg0
+    let big_wg = spv_compute_local_size(32u32, 32u32, 2u32)
+    let m_wgb = try { let _ = validate_spirv_module(big_wg.view_of(), "main", StageMask.compute(), .None)?
+        false } catch { ModuleError.InvalidWorkgroup { x, y, z } => x == 32u32 && y == 32u32 && z == 2u32, err => fail err }
+    assert m_wgb
+    let edge = spv_compute_local_size(16u32, 16u32, 4u32)
+    let m_wg_edge = validate_spirv_module(edge.view_of(), "main", StageMask.compute(), .Some([16u32, 16u32, 4u32]))?
+    assert m_wg_edge.local_size_for(1u32) == .Some([16u32, 16u32, 4u32])
+}
+
+test "SPIR-V parser rejects malformed, truncated and inconsistent binaries" {
+    let empty: [u8] = []
+    let e1 = try { let _ = parse_spirv(empty)?
+        false } catch { ModuleError.EmptyModule {} => true, err => fail err }
+    assert e1
+    let short = Vec.filled(19u64, 0u8)
+    let e2 = try { let _ = parse_spirv(short.view_of())?
+        false } catch { ModuleError.TooShort { len, need } => len == 19u64 && need == 20u64, err => fail err }
+    assert e2
+    let unaligned = spv_header(0x0001_0300u32, 4u32)
+    unaligned.push_byte(0u8)
+    let e3 = try { let _ = parse_spirv(unaligned.view_of())?
+        false } catch { ModuleError.BadLength { len } => len == 21u64, err => fail err }
+    assert e3
+    let hdr = spv_header(0x0001_0300u32, 4u32)
+    let badmagic = spv_set_word(hdr.view_of(), 0u64, 0xdead_beefu32)
+    let e4 = try { let _ = parse_spirv(badmagic.view_of())?
+        false } catch { ModuleError.BadMagic {} => true, err => fail err }
+    assert e4
+    let swapped = spv_words_to_bytes([0x0302_2307u32, 0x0001_0300u32, 0u32, 4u32, 0u32])
+    let e5 = try { let _ = parse_spirv(swapped.view_of())?
+        false } catch { ModuleError.WrongEndianness {} => true, err => fail err }
+    assert e5
+    let badver = spv_header(0x0001_0700u32, 4u32)
+    let e6 = try { let _ = parse_spirv(badver.view_of())?
+        false } catch { ModuleError.UnsupportedVersion { version } => version == 0x0001_0700u32, err => fail err }
+    assert e6
+    let reservedver = spv_header(0x0101_0300u32, 4u32)
+    let e7 = try { let _ = parse_spirv(reservedver.view_of())?
+        false } catch { ModuleError.UnsupportedVersion { .. } => true, err => fail err }
+    assert e7
+    let zerobound = spv_header(0x0001_0300u32, 0u32)
+    let e8 = try { let _ = parse_spirv(zerobound.view_of())?
+        false } catch { ModuleError.ZeroBound {} => true, err => fail err }
+    assert e8
+    let nonzero = set_u32_in(hdr.view_of(), 16u64, 1u32)
+    let e9 = try { let _ = parse_spirv(nonzero.view_of())?
+        false } catch { ModuleError.NonZeroReserved {} => true, err => fail err }
+    assert e9
+    let zerowc = spv_words_to_bytes([0x0723_0203u32, 0x0001_0300u32, 0u32, 4u32, 0u32, 0u32])
+    let e10 = try { let _ = parse_spirv(zerowc.view_of())?
+        false } catch { ModuleError.ZeroWordCount { at } => at == 5u64, err => fail err }
+    assert e10
+    let trunc = spv_words_to_bytes([0x0723_0203u32, 0x0001_0300u32, 0u32, 4u32, 0u32, 0x0004_000fu32, 5u32, 1u32])
+    let e11 = try { let _ = parse_spirv(trunc.view_of())?
+        false } catch { ModuleError.TruncatedInstruction { at, word_count } => at == 5u64 && word_count == 4u32, err => fail err }
+    assert e11
+    let boundex = spv_words_to_bytes([0x0723_0203u32, 0x0001_0300u32, 0u32, 4u32, 0u32, 0x0005_000fu32, 5u32, 5u32, 0x6e69_616du32, 0u32])
+    let e12 = try { let _ = parse_spirv(boundex.view_of())?
+        false } catch { ModuleError.BoundExceeded { id, bound } => id == 5u32 && bound == 4u32, err => fail err }
+    assert e12
+    let short_ep = spv_words_to_bytes([0x0723_0203u32, 0x0001_0300u32, 0u32, 4u32, 0u32, 0x0003_000fu32, 5u32, 1u32])
+    let e13 = try { let _ = parse_spirv(short_ep.view_of())?
+        false } catch { ModuleError.MalformedEntryPoint {} => true, err => fail err }
+    assert e13
+    let no_nul = spv_words_to_bytes([0x0723_0203u32, 0x0001_0300u32, 0u32, 4u32, 0u32, 0x0004_000fu32, 5u32, 1u32, 0x6161_6161u32])
+    let e14 = try { let _ = parse_spirv(no_nul.view_of())?
+        false } catch { ModuleError.MalformedEntryPoint {} => true, err => fail err }
+    assert e14
+    let empty_name = spv_words_to_bytes([0x0723_0203u32, 0x0001_0300u32, 0u32, 4u32, 0u32, 0x0004_000fu32, 5u32, 1u32, 0u32])
+    let e15 = try { let _ = parse_spirv(empty_name.view_of())?
+        false } catch { ModuleError.EmptyEntryName {} => true, err => fail err }
+    assert e15
+    let dup_ep = spv_words_to_bytes([
+        0x0723_0203u32, 0x0001_0300u32, 0u32, 4u32, 0u32,
+        0x0005_000fu32, 5u32, 1u32, 0x6e69_616du32, 0u32,
+        0x0005_000fu32, 5u32, 1u32, 0x6e69_616du32, 0u32,
+    ])
+    let e16 = try { let _ = parse_spirv(dup_ep.view_of())?
+        false } catch { ModuleError.DuplicateEntryPoint { name } => name == "main", err => fail err }
+    assert e16
+    let dup_ls = spv_words_to_bytes([
+        0x0723_0203u32, 0x0001_0300u32, 0u32, 8u32, 0u32,
+        0x0005_000fu32, 5u32, 1u32, 0x6e69_616du32, 0u32,
+        0x0006_0010u32, 1u32, 17u32, 8u32, 4u32, 1u32,
+        0x0006_0010u32, 1u32, 17u32, 4u32, 4u32, 1u32,
+    ])
+    let e17 = try { let _ = parse_spirv(dup_ls.view_of())?
+        false } catch { ModuleError.DuplicateLocalSize { entry_id } => entry_id == 1u32, err => fail err }
+    assert e17
+    let short_mode = spv_words_to_bytes([0x0723_0203u32, 0x0001_0300u32, 0u32, 4u32, 0u32, 0x0002_0010u32, 1u32])
+    let e18 = try { let _ = parse_spirv(short_mode.view_of())?
+        false } catch { ModuleError.MalformedExecutionMode {} => true, err => fail err }
+    assert e18
+    let long_ls = spv_words_to_bytes([
+        0x0723_0203u32, 0x0001_0300u32, 0u32, 4u32, 0u32,
+        0x0005_000fu32, 5u32, 1u32, 0x6e69_616du32, 0u32,
+        0x0007_0010u32, 1u32, 17u32, 8u32, 4u32, 1u32, 9u32,
+    ])
+    let e19 = try { let _ = parse_spirv(long_ls.view_of())?
+        false } catch { ModuleError.MalformedExecutionMode {} => true, err => fail err }
+    assert e19
+    let bad_deco = spv_words_to_bytes([0x0723_0203u32, 0x0001_0300u32, 0u32, 4u32, 0u32, 0x0003_0047u32, 1u32, 34u32])
+    let e20 = try { let _ = parse_spirv(bad_deco.view_of())?
+        false } catch { ModuleError.MalformedDecoration {} => true, err => fail err }
+    assert e20
+    let bad_var = spv_words_to_bytes([0x0723_0203u32, 0x0001_0300u32, 0u32, 4u32, 0u32, 0x0003_003bu32, 1u32, 1u32])
+    let e21 = try { let _ = parse_spirv(bad_var.view_of())?
+        false } catch { ModuleError.MalformedVariable {} => true, err => fail err }
+    assert e21
+    let bad_ptr = spv_words_to_bytes([0x0723_0203u32, 0x0001_0300u32, 0u32, 4u32, 0u32, 0x0003_0020u32, 1u32, 2u32])
+    let e22 = try { let _ = parse_spirv(bad_ptr.view_of())?
+        false } catch { ModuleError.MalformedType {} => true, err => fail err }
+    assert e22
+    let bad_lsid = spv_words_to_bytes([
+        0x0723_0203u32, 0x0001_0300u32, 0u32, 8u32, 0u32,
+        0x0005_000fu32, 5u32, 1u32, 0x6e69_616du32, 0u32,
+        0x0006_014bu32, 1u32, 38u32, 2u32, 3u32, 4u32,
+    ])
+    let e23 = try { let _ = parse_spirv(bad_lsid.view_of())?
+        false } catch { ModuleError.MalformedExecutionMode {} => true, err => fail err }
+    assert e23
+}
+
+// ---------------------------------------------------------------------------
+// 7. MSL validation and entry extraction
+// ---------------------------------------------------------------------------
+
+test "MSL validation and entry extraction handle qualifiers, comments and literals" {
+    let src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void cs_main(device const uint* a [[buffer(0)]], uint gid [[thread_position_in_grid]]) { }\nvertex float4 vs_main() { return float4(0.0); }\nfragment float4 fs_main(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return float4(0.0); }\n"
+    let entries = extract_msl_entries(src)
+    assert entries.len() == 3u64
+    let seen_k = false
+    let seen_v = false
+    let seen_f = false
+    for e in entries {
+        if e.name == "cs_main" && e.stage == StageMask.compute() { seen_k = true }
+        if e.name == "vs_main" && e.stage == StageMask.vertex() { seen_v = true }
+        if e.name == "fs_main" && e.stage == StageMask.fragment() { seen_f = true }
+    }
+    assert seen_k && seen_v && seen_f
+    validate_msl(src, "cs_main", StageMask.compute())?
+    validate_msl(src, "vs_main", StageMask.vertex())?
+    validate_msl(src, "fs_main", StageMask.fragment())?
+    validate_msl(src, "cs_main")?
+
+    let attr_src = "[[kernel]] void attr_kernel(uint id [[thread_position_in_grid]]) { }\n[[vertex]] float4 attr_vertex() { return float4(0.0); }\n[[fragment]] float4 attr_fragment() { return float4(0.0); }\n"
+    let attr_entries = extract_msl_entries(attr_src)
+    assert attr_entries.len() == 3u64
+    let ak = false
+    let av = false
+    let af = false
+    for e in attr_entries {
+        if e.name == "attr_kernel" && e.stage == StageMask.compute() { ak = true }
+        if e.name == "attr_vertex" && e.stage == StageMask.vertex() { av = true }
+        if e.name == "attr_fragment" && e.stage == StageMask.fragment() { af = true }
+    }
+    assert ak && av && af
+    validate_msl(attr_src, "attr_kernel", StageMask.compute())?
+    validate_msl(attr_src, "attr_vertex", StageMask.vertex())?
+    validate_msl(attr_src, "attr_fragment", StageMask.fragment())?
+
+    let dedup_src = "kernel void dup() { }\nkernel void dup() { }\n"
+    let dedup_entries = extract_msl_entries(dedup_src)
+    assert dedup_entries.len() == 1u64 && dedup_entries[0u64].name == "dup"
+    validate_msl(dedup_src, "dup", StageMask.compute())?
+
+    let c1 = try { validate_msl("// cs_main\nkernel void other() {}", "cs_main", StageMask.compute())?
+        false } catch { ModuleError.EntryPointMissing { name } => name == "cs_main", err => fail err }
+    assert c1
+    let c2 = try { validate_msl("/* cs_main */ kernel void other() {}", "cs_main", StageMask.compute())?
+        false } catch { ModuleError.EntryPointMissing { name } => name == "cs_main", err => fail err }
+    assert c2
+    let c3 = try { validate_msl("const char* s = \"cs_main\"; kernel void other() {}", "cs_main", StageMask.compute())?
+        false } catch { ModuleError.EntryPointMissing { name } => name == "cs_main", err => fail err }
+    assert c3
+    let c4 = try { validate_msl("const int cs_main = 1; kernel void other() {}", "cs_main", StageMask.compute())?
+        false } catch { ModuleError.EntryPointMissing { name } => name == "cs_main", err => fail err }
+    assert c4
+    let c5 = try { validate_msl("kernel int cs_main;", "cs_main", StageMask.compute())?
+        false } catch { ModuleError.EntryPointMissing { name } => name == "cs_main", err => fail err }
+    assert c5
+    let c6 = try { validate_msl("fragment float4 cs_main() { return float4(0.0); }", "cs_main", StageMask.compute())?
+        false } catch { ModuleError.StageMismatch { expected, actual } => expected == 5u32 && actual == 4u32, err => fail err }
+    assert c6
+    let c7 = try { validate_msl("vertex float4 vs_main() { return float4(0.0); }", "vs_main", StageMask.fragment())?
+        false } catch { ModuleError.StageMismatch { expected, actual } => expected == 4u32 && actual == 0u32, err => fail err }
+    assert c7
+
+    let buf: Vec<u8> = []
+    buf.push_str("kernel void main() {}")
+    let nul_at = buf.len()
+    buf.push_byte(0u8)
+    buf.push_str("// trailing")
+    let e_nul = try { validate_msl_bytes(buf.view_of(), "main")?
+        false } catch { ModuleError.EmbeddedNul { offset } => offset == nul_at, err => fail err }
+    assert e_nul
+    let bad_utf8: [u8] = [0xffu8, 0xfeu8, 0xfdu8]
+    let e_utf8 = try { validate_msl_bytes(bad_utf8, "main")?
+        false } catch { ModuleError.InvalidUtf8 {} => true, err => fail err }
+    assert e_utf8
+    let e_empty = try { validate_msl("", "main")?
+        false } catch { ModuleError.EmptyModule {} => true, err => fail err }
+    assert e_empty
+    let e_ws = try { validate_msl("  \n\t\r", "main")?
+        false } catch { ModuleError.EmptyModule {} => true, err => fail err }
+    assert e_ws
+    let e_en = try { validate_msl("kernel void main() {}", "")?
+        false } catch { ModuleError.EmptyEntryName {} => true, err => fail err }
+    assert e_en
+    let e_invalid1 = try { validate_msl("kernel void main() {}", "main(")?
+        false } catch { ModuleError.InvalidEntryName {} => true, err => fail err }
+    assert e_invalid1
+    let e_invalid2 = try { validate_msl("kernel void main() {}", "1main")?
+        false } catch { ModuleError.InvalidEntryName {} => true, err => fail err }
+    assert e_invalid2
+    let e_invalid3 = try { validate_msl("kernel void main() {}", "bad name")?
+        false } catch { ModuleError.InvalidEntryName {} => true, err => fail err }
+    assert e_invalid3
+
+    let ms = ShaderModule.from_msl(src, "cs_main", StageMask.compute(), [4u32, 4u32, 1u32])?
+    ms.validate()?
+    assert ms.format == .Msl && ms.entry == "cs_main" && ms.stage == StageMask.compute()
+    assert ms.workgroup[0u64] == 4u32 && ms.workgroup[1u64] == 4u32 && ms.workgroup[2u64] == 1u32
+    let ms2 = ShaderModule.from_msl("kernel void cs_main() { }", "cs_main", StageMask.compute(), [4u32, 4u32, 1u32])?
+    assert !same_key(ms.digest(), ms2.digest())
+    let raw = copy_bytes("kernel void cs_main() {}")
+    let msb = ShaderModule.from_msl_bytes(raw.view_of(), "cs_main", StageMask.compute(), [2u32, 1u32, 1u32])?
+    msb.validate()?
+    assert msb.format == .Msl && same_key(msb.digest(), gpu.CacheKey.hash_bytes(raw.view_of()))
+    let bad_stage = try { let _ = ShaderModule.from_msl(src, "cs_main", StageMask.all(), [1u32, 1u32, 1u32])?
+        false } catch { ModuleError.InvalidStageMask { bits } => bits == 7u32, err => fail err }
+    assert bad_stage
+    let big_wg = try { let _ = ShaderModule.from_msl(src, "cs_main", StageMask.compute(), [32u32, 32u32, 2u32])?
+        false } catch { ModuleError.InvalidWorkgroup { x, y, z } => x == 32u32 && y == 32u32 && z == 2u32, err => fail err }
+    assert big_wg
+}
+
+// ---------------------------------------------------------------------------
+// 8. metallib and DXIL validation
+// ---------------------------------------------------------------------------
+
+test "metallib and DXIL validators accept real containers and reject corruption" {
+    let mtl = metallib_stub()
+    validate_metallib(mtl.view_of(), "main")?
+    validate_metallib(mtl.view_of())?
+    let m = ShaderModule.from_metallib(mtl.view_of(), "main", StageMask.compute(), [8u32, 1u32, 1u32])?
+    m.validate()?
+    assert m.format == .Metallib && m.entry == "main" && m.stage == StageMask.compute()
+    let empty: [u8] = []
+    let e1 = try { validate_metallib(empty, "main")?
+        false } catch { ModuleError.EmptyModule {} => true, err => fail err }
+    assert e1
+    let short4: [u8] = [0x4du8, 0x54u8, 0x4cu8, 0x42u8]
+    let e2 = try { validate_metallib(short4, "main")?
+        false } catch { ModuleError.TooShort { len, need } => len == 4u64 && need == 88u64, err => fail err }
+    assert e2
+    let badmagic = set_byte(mtl.view_of(), 0u64, 0x00u8)
+    let e3 = try { validate_metallib(badmagic.view_of(), "main")?
+        false } catch { ModuleError.BadMagic {} => true, err => fail err }
+    assert e3
+    let badsize = set_u64_in(mtl.view_of(), 16u64, 89u64)
+    let e4 = try { validate_metallib(badsize.view_of(), "main")?
+        false } catch { ModuleError.SizeMismatch { declared, actual } => declared == 89u64 && actual == 88u64, err => fail err }
+    assert e4
+    let badsec = copy_bytes(mtl.view_of())
+    badsec.put_u64_le(24u64, 72u64)
+    badsec.put_u64_le(32u64, 17u64)
+    let e5 = try { validate_metallib(badsec.view_of(), "main")?
+        false } catch { ModuleError.MalformedContainer {} => true, err => fail err }
+    assert e5
+    let badoff = copy_bytes(mtl.view_of())
+    badoff.put_u64_le(40u64, 100u64)
+    let e6 = try { validate_metallib(badoff.view_of(), "main")?
+        false } catch { ModuleError.MalformedContainer {} => true, err => fail err }
+    assert e6
+    validate_metallib(mtl.view_of(), "")?
+    let e7 = try { let _ = ShaderModule.from_metallib(mtl.view_of(), "", StageMask.compute(), [1u32, 1u32, 1u32])?
+        false } catch { ModuleError.EmptyEntryName {} => true, err => fail err }
+    assert e7
+    let e8 = try { validate_metallib(mtl.view_of(), "bad name")?
+        false } catch { ModuleError.InvalidEntryName {} => true, err => fail err }
+    assert e8
+    let e9 = try { let _ = ShaderModule.from_metallib(mtl.view_of(), "main", StageMask.all(), [1u32, 1u32, 1u32])?
+        false } catch { ModuleError.InvalidStageMask { bits } => bits == 7u32, err => fail err }
+    assert e9
+    let e10 = try { let _ = ShaderModule.from_metallib(mtl.view_of(), "main", StageMask.compute(), [0u32, 1u32, 1u32])?
+        false } catch { ModuleError.InvalidWorkgroup { x, .. } => x == 0u32, err => fail err }
+    assert e10
+    let mod_bad = try { let _ = ShaderModule.from_metallib(badmagic.view_of(), "main", StageMask.compute(), [1u32, 1u32, 1u32])?
+        false } catch { ModuleError.BadMagic {} => true, err => fail err }
+    assert mod_bad
+
+    let dxbc = dxbc_stub()
+    validate_dxil(dxbc.view_of())?
+    let one = dxbc_one_chunk()
+    validate_dxil(one.view_of())?
+    let bitcode: [u8] = [0x42u8, 0x43u8, 0xc0u8, 0xdeu8]
+    validate_dxil(bitcode)?
+    let dx = ShaderModule.from_dxil(dxbc.view_of(), "main", StageMask.compute(), [1u32, 1u32, 1u32])?
+    dx.validate()?
+    assert dx.format == .Dxil && dx.entry == "main" && dx.stage == StageMask.compute()
+    let dxb = ShaderModule.from_dxil(bitcode, "main", StageMask.fragment(), [1u32, 1u32, 1u32])?
+    dxb.validate()?
+    let d1 = try { validate_dxil(empty)?
+        false } catch { ModuleError.EmptyModule {} => true, err => fail err }
+    assert d1
+    let tiny: [u8] = [0x01u8, 0x02u8, 0x03u8]
+    let d2 = try { validate_dxil(tiny)?
+        false } catch { ModuleError.TooShort { len, need } => len == 3u64 && need == 4u64, err => fail err }
+    assert d2
+    let bad4: [u8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let d3 = try { validate_dxil(bad4)?
+        false } catch { ModuleError.BadMagic {} => true, err => fail err }
+    assert d3
+    let dxbc4: [u8] = [0x44u8, 0x58u8, 0x42u8, 0x43u8]
+    let d4 = try { validate_dxil(dxbc4)?
+        false } catch { ModuleError.TooShort { len, need } => len == 4u64 && need == 32u64, err => fail err }
+    assert d4
+    let badsz = set_u32_in(dxbc.view_of(), 24u64, 33u32)
+    let d5 = try { validate_dxil(badsz.view_of())?
+        false } catch { ModuleError.SizeMismatch { declared, actual } => declared == 33u64 && actual == 32u64, err => fail err }
+    assert d5
+    let badchunk = set_u32_in(one.view_of(), 32u64, 44u32)
+    let d6 = try { validate_dxil(badchunk.view_of())?
+        false } catch { ModuleError.MalformedContainer {} => true, err => fail err }
+    assert d6
+    let badtable = set_u32_in(one.view_of(), 32u64, 32u32)
+    let d7 = try { validate_dxil(badtable.view_of())?
+        false } catch { ModuleError.MalformedContainer {} => true, err => fail err }
+    assert d7
+    let manychunks = set_u32_in(one.view_of(), 28u64, 1000u32)
+    let d8 = try { validate_dxil(manychunks.view_of())?
+        false } catch { ModuleError.MalformedContainer {} => true, err => fail err }
+    assert d8
+    let d9 = try { let _ = ShaderModule.from_dxil(dxbc.view_of(), "bad name", StageMask.compute(), [1u32, 1u32, 1u32])?
+        false } catch { ModuleError.InvalidEntryName {} => true, err => fail err }
+    assert d9
+    let d10 = try { let _ = ShaderModule.from_dxil(dxbc.view_of(), "main", StageMask.all(), [1u32, 1u32, 1u32])?
+        false } catch { ModuleError.InvalidStageMask { bits } => bits == 7u32, err => fail err }
+    assert d10
+}
+
+// ---------------------------------------------------------------------------
+// 9. Raster interfaces
+
+test "raster reflection, varying interfaces and targets" {
+    let lo = LayoutOptions {}
+    let st = StructDesc.build("Frame", .Std140, [fdesc("m", .Mat4)])?
+    let structs: Vec<StructDesc> = [st]
+    let vs: Vec<BindingEntry> = [e_uniform(0u32, 0u32, "frame", StageMask.vertex())]
+    let fs: Vec<BindingEntry> = [
+        e_uniform(0u32, 0u32, "frame", StageMask.fragment()),
+        e_sampled(1u32, 0u32, "albedo", StageMask.fragment(), .Some(.Rgba8Unorm)),
+        e_storage_rw(2u32, 0u32, "out", StageMask.fragment()),
+    ]
+    let vo: Vec<Varying> = [
+        Varying { location: 0u32, name: "pos", kind: .Vec3, interp: .Perspective },
+        Varying { location: 1u32, name: "uv", kind: .Vec2, interp: .Perspective },
+        Varying { location: 2u32, name: "mat", kind: .Uint, interp: .Flat },
+    ]
+    let fi: Vec<Varying> = [
+        Varying { location: 0u32, name: "world_pos", kind: .Vec3, interp: .Perspective },
+        Varying { location: 1u32, name: "uv", kind: .Vec2, interp: .Perspective },
+        Varying { location: 2u32, name: "mat", kind: .Uint, interp: .Flat },
+    ]
+    check_varying_interface(vo, fi)?
+    let targets: Vec<ColorTarget> = [
+        ColorTarget { location: 0u32, format: .Rgba8Unorm },
+        ColorTarget { location: 1u32, format: .Rgba16Float },
+    ]
+    let r = ReflectedRaster {
+        vertex_entry: "vs_main"
+        fragment_entry: "fs_main"
+        vertex_bindings: move vs
+        fragment_bindings: move fs
+        vertex_outputs: move vo
+        fragment_inputs: move fi
+        color_targets: move targets
+        depth_output: .Some(.Depth32Float)
+        push_constant_bytes: 16u32
+        structs: move structs
+    }
+    r.validate(lo)?
+    let l = r.to_pipeline_layout(lo)?
+    assert l.groups.len() == 3u64 && l.push_constant_size == 16u32
+    let g0 = l.groups[0u64]
+    assert g0.entries.len() == 1u64 && g0.entries[0u64].name == "frame"
+    assert g0.entries[0u64].stages.contains(StageMask.vertex()) && g0.entries[0u64].stages.contains(StageMask.fragment())
+    let g2 = l.groups[2u64]
+    assert g2.entries[0u64].kind == .StorageBufferRw && g2.entries[0u64].stages == StageMask.fragment()
+
+    let kf: VaryingKind = .Float
+    let kv2: VaryingKind = .Vec2
+    let kv3: VaryingKind = .Vec3
+    let kv4: VaryingKind = .Vec4
+    let ku: VaryingKind = .Uint
+    assert kf.lanes() == 1u32 && kv2.lanes() == 2u32 && kv3.lanes() == 3u32 && kv4.lanes() == 4u32 && ku.lanes() == 1u32
+    assert ku.is_integer() && !kf.is_integer() && !kv4.is_integer()
+
+    let vs0: Vec<Varying> = [Varying { location: 0u32, name: "a", kind: .Vec3, interp: .Perspective }]
+    let fs1: Vec<Varying> = [Varying { location: 1u32, name: "b", kind: .Vec3, interp: .Perspective }]
+    let m1 = try { check_varying_interface(vs0, fs1)?
+        false } catch { VaryingError.MissingInput { location } => location == 0u32, err => fail err }
+    assert m1
+    let no_out: Vec<Varying> = []
+    let fs2: Vec<Varying> = [Varying { location: 2u32, name: "b", kind: .Vec3, interp: .Perspective }]
+    let m2 = try { check_varying_interface(no_out, fs2)?
+        false } catch { VaryingError.MissingOutput { location } => location == 2u32, err => fail err }
+    assert m2
+    let fs_wrong: Vec<Varying> = [Varying { location: 0u32, name: "a", kind: .Vec4, interp: .Perspective }]
+    let m3 = try { check_varying_interface(vs0, fs_wrong)?
+        false } catch { VaryingError.TypeMismatch { location, vs: vk, fs: fk } => location == 0u32 && vk == .Vec3 && fk == .Vec4, err => fail err }
+    assert m3
+    let fs_flat: Vec<Varying> = [Varying { location: 0u32, name: "a", kind: .Vec3, interp: .Flat }]
+    let m4 = try { check_varying_interface(vs0, fs_flat)?
+        false } catch { VaryingError.InterpMismatch { location, vs: vi, fs: fii } => location == 0u32 && vi == .Perspective && fii == .Flat, err => fail err }
+    assert m4
+    let dup_vs: Vec<Varying> = [
+        Varying { location: 0u32, name: "a", kind: .Vec3, interp: .Perspective },
+        Varying { location: 0u32, name: "b", kind: .Vec3, interp: .Perspective },
+    ]
+    let m5 = try { check_varying_interface(dup_vs, fs_wrong)?
+        false } catch { VaryingError.DuplicateLocation { location } => location == 0u32, err => fail err }
+    assert m5
+    let m6 = try { check_varying_interface(vs0, dup_vs)?
+        false } catch { VaryingError.DuplicateLocation { location } => location == 0u32, err => fail err }
+    assert m6
+    let int_bad_vs: Vec<Varying> = [Varying { location: 0u32, name: "i", kind: .Uint, interp: .Perspective }]
+    let m7 = try { check_varying_interface(int_bad_vs, int_bad_vs)?
+        false } catch { VaryingError.InvalidInterpolation { location, kind, interp } => location == 0u32 && kind == .Uint && interp == .Perspective, err => fail err }
+    assert m7
+    let int_vs: Vec<Varying> = [Varying { location: 0u32, name: "i", kind: .Uint, interp: .Flat }]
+    let int_fs_bad: Vec<Varying> = [Varying { location: 0u32, name: "i", kind: .Uint, interp: .NoPerspective }]
+    let m8 = try { check_varying_interface(int_vs, int_fs_bad)?
+        false } catch { VaryingError.InvalidInterpolation { location, interp, .. } => location == 0u32 && interp == .NoPerspective, err => fail err }
+    assert m8
+
+    let many: Vec<ColorTarget> = []
+    for i in 0..9u64 { many.push(ColorTarget { location: i.to_u32(), format: .Rgba8Unorm }) }
+    let t1 = try { ReflectedRaster { color_targets: move many }.validate_targets()?
+        false } catch { ReflectError.TooManyColorTargets { count } => count == 9u32, err => fail err }
+    assert t1
+    let dup_t: Vec<ColorTarget> = [ColorTarget { location: 1u32, format: .Rgba8Unorm }, ColorTarget { location: 1u32, format: .Rgba16Float }]
+    let t2 = try { ReflectedRaster { color_targets: move dup_t }.validate_targets()?
+        false } catch { ReflectError.DuplicateColorTarget { location } => location == 1u32, err => fail err }
+    assert t2
+    let oob_t: Vec<ColorTarget> = [ColorTarget { location: 8u32, format: .Rgba8Unorm }]
+    let t3 = try { ReflectedRaster { color_targets: move oob_t }.validate_targets()?
+        false } catch { ReflectError.ColorTargetLocationOutOfRange { location } => location == 8u32, err => fail err }
+    assert t3
+    let depth_t: Vec<ColorTarget> = [ColorTarget { location: 0u32, format: .Depth32Float }]
+    let t4 = try { ReflectedRaster { color_targets: move depth_t }.validate_targets()?
+        false } catch { ReflectError.InvalidColorFormat { location } => location == 0u32, err => fail err }
+    assert t4
+    let bad_depth = try { ReflectedRaster { depth_output: .Some(.Rgba8Unorm) }.validate_targets()?
+        false } catch { ReflectError.InvalidDepthFormat {} => true, err => fail err }
+    assert bad_depth
+    ReflectedRaster { depth_output: .Some(.Depth32Float) }.validate_targets()?
+    ReflectedRaster { depth_output: .Some(.Depth16Unorm) }.validate_targets()?
+    ReflectedRaster { depth_output: .Some(.Depth32FloatStencil8) }.validate_targets()?
+
+    let rw_vs: Vec<BindingEntry> = [e_storage_rw(0u32, 0u32, "rw", StageMask.vertex())]
+    let t7 = try { ReflectedRaster { vertex_bindings: move rw_vs }.validate(lo)?
+        false } catch { LayoutError.WritableStorageInVertex { binding, .. } => binding == 0u32, err => fail err }
+    assert t7
+    let rw_vs_ok: Vec<BindingEntry> = [e_storage_rw(0u32, 0u32, "rw", StageMask.vertex())]
+    let allow = LayoutOptions { allow_writable_in_vertex: true }
+    let allowed = ReflectedRaster { vertex_bindings: move rw_vs_ok }
+    allowed.validate(allow)?
+
+    let bad_struct = StructDesc.build("Bad", .Std430, [fdesc("a", .F32)])?
+    bad_struct.size = 8u32
+    bad_struct.stride = 8u32
+    let sc: Vec<StructDesc> = [bad_struct]
+    let t8 = try { ReflectedRaster { structs: move sc }.validate(lo)?
+        false } catch { LayoutError.StructSizeMismatch { .. } => true, err => fail err }
+    assert t8
+    let vo_bad: Vec<Varying> = [Varying { location: 0u32, name: "a", kind: .Vec3, interp: .Perspective }]
+    let t9 = try { ReflectedRaster { vertex_outputs: move vo_bad }.validate(lo)?
+        false } catch { VaryingError.MissingInput { location } => location == 0u32, err => fail err }
+    assert t9
+    let bad_bind_vs: Vec<BindingEntry> = [e_uniform(0u32, 0u32, "u", StageMask.vertex())]
+    let bad_bind_fs: Vec<BindingEntry> = [e_uniform(0u32, 0u32, "u", StageMask.fragment())]
+    let bad_bind = ReflectedRaster { vertex_bindings: move bad_bind_vs, fragment_bindings: move bad_bind_fs }
+    bad_bind.validate(lo)?
+}
+
+// 10. Variant keys and bounded LRU variant cache
+// ---------------------------------------------------------------------------
+
+priv fn compute_key_base() -> ComputeVariantKey {
+    let specs: Vec<SpecConstant> = [
+        SpecConstant { id: 2u32, value: .U32 { value: 9u32 } },
+        SpecConstant { id: 0u32, value: .Bool { value: true } },
+        SpecConstant { id: 1u32, value: SpecValue.f32(1.5f32) },
+    ]
+    ComputeVariantKey {
+        module_digest: digest_filled(1u8)
+        entry: "main"
+        spec_constants: move specs
+        layout_fingerprint: digest_filled(2u8)
+        backend: .Vulkan
+    }
+}
+
+priv fn raster_key_base() -> RasterVariantKey {
+    let specs: Vec<SpecConstant> = [SpecConstant { id: 5u32, value: .I32 { value: -3i32 } }]
+    let colors: Vec<gpu.TextureFormat> = [.Rgba8Unorm, .Rgba16Float]
+    RasterVariantKey {
+        vertex_module_digest: digest_filled(11u8)
+        vertex_entry: "vs_main"
+        fragment_module_digest: digest_filled(12u8)
+        fragment_entry: "fs_main"
+        spec_constants: move specs
+        layout_fingerprint: digest_filled(13u8)
+        target: RasterTargetSpec {
+            color_targets: move colors
+            depth_format: .Some(.Depth32Float)
+            samples: 1u32
+            depth_write: true
+            depth_compare: .LessEqual
+            topology: .TriangleList
+            cull: .Back
+            blend: true
+        }
+        backend: .Vulkan
+    }
+}
+
+test "variant keys are order independent, bit sensitive and backend sensitive" {
+    let base = compute_key_base().canonical()?
+    let sorted_specs: Vec<SpecConstant> = [
+        SpecConstant { id: 0u32, value: .Bool { value: true } },
+        SpecConstant { id: 1u32, value: SpecValue.f32(1.5f32) },
+        SpecConstant { id: 2u32, value: .U32 { value: 9u32 } },
+    ]
+    let sorted_key = ComputeVariantKey {
+        module_digest: digest_filled(1u8)
+        entry: "main"
+        spec_constants: move sorted_specs
+        layout_fingerprint: digest_filled(2u8)
+        backend: .Vulkan
+    }.canonical()?
+    assert same_variant_key(base, sorted_key)
+    assert same_variant_key(base, compute_variant_key(compute_key_base())?)
+
+    let dup_specs: Vec<SpecConstant> = [
+        SpecConstant { id: 4u32, value: .U32 { value: 1u32 } },
+        SpecConstant { id: 4u32, value: .U32 { value: 2u32 } },
+    ]
+    let dup_key = ComputeVariantKey { spec_constants: move dup_specs }
+    let r_dup = try { let _ = dup_key.canonical()?
+        false } catch { KeyError.DuplicateSpecId { id } => id == 4u32, err => fail err }
+    assert r_dup
+    let empty_entry = ComputeVariantKey { entry: "" }
+    let r_entry = try { let _ = empty_entry.canonical()?
+        false } catch { KeyError.EmptyEntryName {} => true, err => fail err }
+    assert r_entry
+
+    let km = compute_key_base()
+    km.backend = .Metal
+    let kw = compute_key_base()
+    kw.backend = .WebGpu
+    let kd = compute_key_base()
+    kd.backend = .D3d12
+    let key_metal = km.canonical()?
+    let key_webgpu = kw.canonical()?
+    let key_d3d12 = kd.canonical()?
+    assert !same_variant_key(base, key_metal) && !same_variant_key(base, key_webgpu) && !same_variant_key(base, key_d3d12)
+    assert !same_variant_key(key_metal, key_d3d12) && !same_variant_key(key_webgpu, key_d3d12)
+
+    let kdig = compute_key_base()
+    kdig.module_digest = digest_filled(3u8)
+    let kent = compute_key_base()
+    kent.entry = "other"
+    let klay = compute_key_base()
+    klay.layout_fingerprint = digest_filled(4u8)
+    assert !same_variant_key(base, kdig.canonical()?)
+    assert !same_variant_key(base, kent.canonical()?)
+    assert !same_variant_key(base, klay.canonical()?)
+
+    let sf: Vec<SpecConstant> = [SpecConstant { id: 0u32, value: .Bool { value: false } }]
+    let st: Vec<SpecConstant> = [SpecConstant { id: 0u32, value: .Bool { value: true } }]
+    let su: Vec<SpecConstant> = [SpecConstant { id: 0u32, value: .U32 { value: 1u32 } }]
+    let si: Vec<SpecConstant> = [SpecConstant { id: 0u32, value: .I32 { value: 1i32 } }]
+    let sf2: Vec<SpecConstant> = [SpecConstant { id: 0u32, value: .Bool { value: false } }]
+    let sf3: Vec<SpecConstant> = [SpecConstant { id: 0u32, value: .Bool { value: false } }]
+    assert same_variant_key(ComputeVariantKey { spec_constants: move sf2 }.canonical()?, ComputeVariantKey { spec_constants: move sf3 }.canonical()?)
+    let kb_false = ComputeVariantKey { spec_constants: move st }.canonical()?
+    let kb_true = ComputeVariantKey { spec_constants: move sf }.canonical()?
+    assert !same_variant_key(kb_false, kb_true)
+    assert !same_variant_key(ComputeVariantKey { spec_constants: move su }.canonical()?, ComputeVariantKey { spec_constants: move si }.canonical()?)
+
+    assert std.f32.to_bits(-0.0f32) == 0x8000_0000u32 && std.f32.to_bits(0.0f32) == 0u32
+    let pz: Vec<SpecConstant> = [SpecConstant { id: 0u32, value: SpecValue.f32(0.0f32) }]
+    let nz: Vec<SpecConstant> = [SpecConstant { id: 0u32, value: SpecValue.from_f32(-0.0f32) }]
+    assert !same_variant_key(ComputeVariantKey { spec_constants: move pz }.canonical()?, ComputeVariantKey { spec_constants: move nz }.canonical()?)
+    let nan1: Vec<SpecConstant> = [SpecConstant { id: 0u32, value: .F32Bits { bits: 0x7fc0_0001u32 } }]
+    let nan2: Vec<SpecConstant> = [SpecConstant { id: 0u32, value: .F32Bits { bits: 0x7fc0_0002u32 } }]
+    let nan1b: Vec<SpecConstant> = [SpecConstant { id: 0u32, value: .F32Bits { bits: 0x7fc0_0001u32 } }]
+    let kn1 = ComputeVariantKey { spec_constants: move nan1 }.canonical()?
+    let kn2 = ComputeVariantKey { spec_constants: move nan2 }.canonical()?
+    let kn1b = ComputeVariantKey { spec_constants: move nan1b }.canonical()?
+    assert !same_variant_key(kn1, kn2) && same_variant_key(kn1, kn1b)
+    assert SpecValue.f32(1.5f32).as_f32() == 1.5f32 && SpecValue.from_f32(2.0f32).as_f32() == 2.0f32
+    assert SpecValue.U32 { value: 7u32 }.as_f32() == 0.0f32
+
+    let rbase = raster_key_base().canonical()?
+    assert same_variant_key(rbase, raster_variant_key(raster_key_base())?)
+    let r2 = raster_key_base()
+    r2.fragment_entry = "fs_alt"
+    assert !same_variant_key(rbase, r2.canonical()?)
+    let r3 = raster_key_base()
+    r3.vertex_entry = "vs_alt"
+    assert !same_variant_key(rbase, r3.canonical()?)
+    let r4 = raster_key_base()
+    r4.vertex_module_digest = digest_filled(21u8)
+    assert !same_variant_key(rbase, r4.canonical()?)
+    let r5 = raster_key_base()
+    r5.fragment_module_digest = digest_filled(22u8)
+    assert !same_variant_key(rbase, r5.canonical()?)
+    let r6 = raster_key_base()
+    r6.layout_fingerprint = digest_filled(23u8)
+    assert !same_variant_key(rbase, r6.canonical()?)
+    let r7 = raster_key_base()
+    r7.backend = .WebGpu
+    let r8 = raster_key_base()
+    r8.backend = .D3d12
+    let r9 = raster_key_base()
+    r9.backend = .Metal
+    assert !same_variant_key(rbase, r7.canonical()?) && !same_variant_key(rbase, r8.canonical()?) && !same_variant_key(rbase, r9.canonical()?)
+    assert !same_variant_key(r7.canonical()?, r8.canonical()?)
+    let r10 = raster_key_base()
+    r10.target.color_targets[1u64] = .Rgba32Float
+    assert !same_variant_key(rbase, r10.canonical()?)
+    let r11 = raster_key_base()
+    let swapped: Vec<gpu.TextureFormat> = [.Rgba16Float, .Rgba8Unorm]
+    r11.target.color_targets = move swapped
+    assert !same_variant_key(rbase, r11.canonical()?)
+    let r12 = raster_key_base()
+    r12.target.depth_format = .None
+    assert !same_variant_key(rbase, r12.canonical()?)
+    let r13 = raster_key_base()
+    r13.target.depth_write = false
+    assert !same_variant_key(rbase, r13.canonical()?)
+    let r14 = raster_key_base()
+    r14.target.depth_compare = .Less
+    assert !same_variant_key(rbase, r14.canonical()?)
+    let r15 = raster_key_base()
+    r15.target.topology = .TriangleStrip
+    assert !same_variant_key(rbase, r15.canonical()?)
+    let r16 = raster_key_base()
+    r16.target.cull = .None
+    assert !same_variant_key(rbase, r16.canonical()?)
+    let r17 = raster_key_base()
+    r17.target.blend = false
+    assert !same_variant_key(rbase, r17.canonical()?)
+    let r18 = raster_key_base()
+    r18.target.samples = 4u32
+    assert !same_variant_key(rbase, r18.canonical()?)
+
+    let bad_samples = raster_key_base()
+    bad_samples.target.samples = 3u32
+    let e1 = try { let _ = bad_samples.canonical()?
+        false } catch { KeyError.InvalidSamples { samples } => samples == 3u32, err => fail err }
+    assert e1
+    let zero_samples = raster_key_base()
+    zero_samples.target.samples = 0u32
+    let e1b = try { let _ = zero_samples.canonical()?
+        false } catch { KeyError.InvalidSamples { samples } => samples == 0u32, err => fail err }
+    assert e1b
+    let many = raster_key_base()
+    let targets: Vec<gpu.TextureFormat> = []
+    for _ in 0..9u64 { targets.push(.Rgba8Unorm) }
+    many.target.color_targets = move targets
+    let e2 = try { let _ = many.canonical()?
+        false } catch { KeyError.TooManyColorTargets { count } => count == 9u32, err => fail err }
+    assert e2
+    let depth_color = raster_key_base()
+    let dc: Vec<gpu.TextureFormat> = [.Depth32Float]
+    depth_color.target.color_targets = move dc
+    let e3 = try { let _ = depth_color.canonical()?
+        false } catch { KeyError.InvalidColorFormat { index } => index == 0u32, err => fail err }
+    assert e3
+    let bad_depth = raster_key_base()
+    bad_depth.target.depth_format = .Some(.Rgba8Unorm)
+    let e4 = try { let _ = bad_depth.canonical()?
+        false } catch { KeyError.InvalidDepthFormat {} => true, err => fail err }
+    assert e4
+    let bad_vs = raster_key_base()
+    bad_vs.vertex_entry = ""
+    let e5 = try { let _ = bad_vs.canonical()?
+        false } catch { KeyError.EmptyEntryName {} => true, err => fail err }
+    assert e5
+    let bad_fs = raster_key_base()
+    bad_fs.fragment_entry = ""
+    let e6 = try { let _ = bad_fs.canonical()?
+        false } catch { KeyError.EmptyEntryName {} => true, err => fail err }
+    assert e6
+}
+
+test "variant cache enforces LRU eviction, byte budgets, replacement and stats" {
+    let k1 = key_of(1u64, 0u64)
+    let k2 = key_of(2u64, 0u64)
+    let k3 = key_of(3u64, 0u64)
+    let c = VariantCache.new(2u32, 100u64)
+    assert c.insert(k1, [1u8, 2u8])
+    assert c.insert(k2, [3u8, 4u8])
+    let s0 = c.stats()
+    assert s0.hits == 0u64 && s0.misses == 0u64 && s0.inserts == 2u64 && s0.evictions == 0u64
+    assert c.len() == 2u32 && c.used_bytes() == 4u64 && c.contains(k1) && c.contains(k2)
+    match c.get(k1) {
+        .Some(v) => assert v.len() == 2u64 && v[0u64] == 1u8 && v[1u64] == 2u8
+        .None => assert false
+    }
+    assert c.get(k2).is_some()
+    assert c.get(k1).is_some()
+    let s1 = c.stats()
+    assert s1.hits == 3u64 && s1.misses == 0u64
+    assert c.insert(k3, [5u8, 6u8])
+    let s2 = c.stats()
+    assert s2.hits == 3u64 && s2.inserts == 3u64 && s2.evictions == 1u64
+    assert c.contains(k1) && !c.contains(k2) && c.contains(k3)
+    assert c.len() == 2u32 && c.used_bytes() == 4u64
+    assert c.get(k2).is_none()
+    assert c.stats().misses == 1u64
+    // contains does not change recency or stats.
+    let now_hits = c.stats().hits
+    assert c.contains(k1)
+    assert c.stats().hits == now_hits
+
+    let bc = VariantCache.new(10u32, 5u64)
+    assert bc.insert(k1, [7u8, 7u8, 7u8])
+    assert bc.insert(k2, [8u8, 8u8, 8u8])
+    assert bc.stats().evictions == 1u64 && bc.used_bytes() == 3u64 && bc.len() == 1u32
+    assert !bc.contains(k1) && bc.contains(k2)
+    assert bc.insert(k3, [9u8, 9u8, 9u8])
+    assert bc.stats().evictions == 2u64 && bc.stats().inserts == 3u64
+    assert !bc.contains(k2) && bc.contains(k3)
+
+    let oc = VariantCache.new(4u32, 5u64)
+    assert oc.insert(k1, [1u8, 2u8, 3u8])
+    assert !oc.insert(k2, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8])
+    assert oc.stats().evictions == 0u64 && oc.stats().inserts == 1u64 && oc.len() == 1u32 && oc.used_bytes() == 3u64
+    assert oc.contains(k1) && !oc.contains(k2)
+
+    let rc = VariantCache.new(4u32, 100u64)
+    assert rc.insert(k1, [1u8, 2u8])
+    assert rc.insert(k1, [1u8, 2u8, 3u8, 4u8])
+    assert rc.len() == 1u32 && rc.used_bytes() == 4u64 && rc.stats().inserts == 2u64 && rc.stats().evictions == 0u64
+    match rc.get(k1) {
+        .Some(v) => assert v.len() == 4u64 && v[3u64] == 4u8
+        .None => assert false
+    }
+    let rb = VariantCache.new(4u32, 3u64)
+    assert rb.insert(k1, [1u8, 2u8])
+    assert !rb.insert(k1, [1u8, 2u8, 3u8, 4u8])
+    assert rb.len() == 1u32 && rb.used_bytes() == 2u64
+    match rb.get(k1) {
+        .Some(v) => assert v.len() == 2u64 && v[1u64] == 2u8
+        .None => assert false
+    }
+
+    let zc = VariantCache.new(0u32, 100u64)
+    assert !zc.insert(k1, [1u8])
+    assert zc.len() == 0u32 && zc.used_bytes() == 0u64 && zc.stats().inserts == 0u64
+    let nb = VariantCache.new(4u32, 0u64)
+    assert nb.insert(k1, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8])
+    assert nb.used_bytes() == 10u64
+    let zerob = VariantCache.new(2u32, 10u64)
+    assert zerob.insert(k1, [])
+    assert zerob.len() == 1u32 && zerob.used_bytes() == 0u64
+    match zerob.get(k1) {
+        .Some(v) => assert v.len() == 0u64
+        .None => assert false
+    }
+    assert zerob.insert(k2, [])
+    assert zerob.len() == 2u32
+
+    let rem = VariantCache.new(4u32, 100u64)
+    assert rem.insert(k1, [1u8, 2u8])
+    assert rem.insert(k2, [3u8, 4u8, 5u8])
+    assert rem.len() == 2u32 && rem.used_bytes() == 5u64
+    assert rem.remove(k1) && !rem.remove(k1)
+    assert rem.len() == 1u32 && rem.used_bytes() == 3u64 && !rem.contains(k1) && rem.contains(k2)
+    let hits_before_clear = rem.stats().inserts
+    rem.clear()
+    assert rem.len() == 0u32 && rem.used_bytes() == 0u64 && !rem.contains(k2)
+    assert rem.stats().inserts == hits_before_clear
+    assert rem.insert(k3, [9u8])
+    assert rem.contains(k3)
+
+    let lru = VariantCache.new(2u32, 0u64)
+    assert lru.insert(k1, [1u8])
+    assert lru.insert(k2, [2u8])
+    assert lru.get(k1).is_some()
+    assert lru.insert(k3, [3u8])
+    assert lru.contains(k1) && !lru.contains(k2) && lru.contains(k3) && lru.stats().evictions == 1u64
+    assert lru.insert(k2, [2u8])
+    assert !lru.contains(k1) && lru.contains(k2) && lru.contains(k3) && lru.stats().evictions == 2u64
+}
+
+test "variant cache encoding is deterministic and decode rejects corruption" {
+    let kA = key_of(1u64, 5u64)
+    let kB = key_of(9u64, 2u64)
+    let kC = key_of(3u64, 2u64)
+    let ca = VariantCache.new(8u32, 0u64)
+    assert ca.insert(kA, [1u8, 2u8, 3u8])
+    assert ca.insert(kB, [4u8, 5u8])
+    assert ca.insert(kC, [6u8])
+    let cb = VariantCache.new(8u32, 0u64)
+    assert cb.insert(kC, [6u8])
+    assert cb.insert(kA, [1u8, 2u8, 3u8])
+    assert cb.insert(kB, [4u8, 5u8])
+    let ea = encode_cache(ca, 0x1111u64, 0x2222u64)
+    let eb = encode_cache(cb, 0x1111u64, 0x2222u64)
+    assert bytes_eq(ea.view_of(), eb.view_of())
+    assert ea.len() == 150u64
+    let edev = encode_cache(ca, 0x1112u64, 0x2222u64)
+    let esrc = encode_cache(ca, 0x1111u64, 0x2223u64)
+    assert !bytes_eq(ea.view_of(), edev.view_of()) && !bytes_eq(ea.view_of(), esrc.view_of())
+    let cd = VariantCache.new(8u32, 0u64)
+    assert cd.insert(kA, [1u8, 2u8, 9u8])
+    assert cd.insert(kB, [4u8, 5u8])
+    assert cd.insert(kC, [6u8])
+    assert !bytes_eq(ea.view_of(), encode_cache(cd, 0x1111u64, 0x2222u64).view_of())
+
+    let k1 = key_of(1u64, 0u64)
+    let k2 = key_of(2u64, 1u64)
+    let k3 = key_of(3u64, 2u64)
+    let c = VariantCache.new(4u32, 100u64)
+    assert c.insert(k1, [1u8, 2u8, 3u8])
+    assert c.insert(k2, [4u8, 5u8])
+    assert c.get(k1).is_some()
+    assert c.get(k3).is_none()
+    let dev = 0xaaaa_bbbb_cccc_ddddu64
+    let src = 0x1122_3344_5566_7788u64
+    let enc = encode_cache(c, dev, src)
+    assert enc.len() == 48u64 + 36u64 + 23u64 + 22u64
+    let dec = decode_cache(enc.view_of(), dev, src, 4u32, 100u64)?
+    let so = c.stats()
+    let sd = dec.stats()
+    assert so.hits == sd.hits && so.misses == sd.misses && so.inserts == sd.inserts && so.evictions == sd.evictions
+    assert so.hits == 1u64 && so.misses == 1u64 && so.inserts == 2u64 && so.evictions == 0u64
+    assert dec.len() == 2u32 && dec.used_bytes() == 5u64 && dec.contains(k1) && dec.contains(k2) && !dec.contains(k3)
+    match dec.get(k1) {
+        .Some(v) => assert v.len() == 3u64 && v[0u64] == 1u8 && v[2u64] == 3u8
+        .None => assert false
+    }
+    match dec.get(k2) {
+        .Some(v) => assert v.len() == 2u64 && v[0u64] == 4u8 && v[1u64] == 5u8
+        .None => assert false
+    }
+    assert dec.stats().hits == 3u64 && dec.stats().misses == 1u64
+
+    let empty = VariantCache.new(2u32, 0u64)
+    let eempty = encode_cache(empty, dev, src)
+    assert eempty.len() == 84u64
+    let dempty = decode_cache(eempty.view_of(), dev, src, 2u32, 0u64)?
+    assert dempty.len() == 0u32 && dempty.used_bytes() == 0u64 && dempty.stats().inserts == 0u64
+    assert dempty.insert(k1, [7u8])
+    assert dempty.contains(k1)
+
+    let r_magic = try { let _ = decode_cache(set_byte(enc.view_of(), 0u64, 0x00u8).view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.BadMagic {} => true, err => fail err }
+    assert r_magic
+    let r_ver = try { let _ = decode_cache(set_u64_in(enc.view_of(), 8u64, 2u64).view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.UnsupportedVersion { version } => version == 2u64, err => fail err }
+    assert r_ver
+    let r_dev = try { let _ = decode_cache(set_u64_in(enc.view_of(), 16u64, dev + 1u64).view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.MetadataMismatch {} => true, err => fail err }
+    assert r_dev
+    let r_src = try { let _ = decode_cache(set_u64_in(enc.view_of(), 24u64, src + 1u64).view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.MetadataMismatch {} => true, err => fail err }
+    assert r_src
+    let r_wrong_dev = try { let _ = decode_cache(enc.view_of(), dev + 1u64, src, 4u32, 100u64)?
+        false } catch { CacheError.MetadataMismatch {} => true, err => fail err }
+    assert r_wrong_dev
+    let r_wrong_src = try { let _ = decode_cache(enc.view_of(), dev, src + 1u64, 4u32, 100u64)?
+        false } catch { CacheError.MetadataMismatch {} => true, err => fail err }
+    assert r_wrong_src
+    let r_flip_body = try { let _ = decode_cache(flip_byte(enc.view_of(), 50u64).view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.ChecksumMismatch {} => true, err => fail err }
+    assert r_flip_body
+    let r_flip_hash = try { let _ = decode_cache(flip_byte(enc.view_of(), 40u64).view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.ChecksumMismatch {} => true, err => fail err }
+    assert r_flip_hash
+    let r_flip_tail = try { let _ = decode_cache(flip_byte(enc.view_of(), enc.len() - 1u64).view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.ChecksumMismatch {} => true, err => fail err }
+    assert r_flip_tail
+
+    let r_tiny = try { let _ = decode_cache(prefix_bytes(enc.view_of(), 47u64).view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.Truncated {} => true, err => fail err }
+    assert r_tiny
+    let r_trunc = try { let _ = decode_cache(prefix_bytes(enc.view_of(), enc.len() - 1u64).view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.Truncated {} => true, err => fail err }
+    assert r_trunc
+    let r_trunc_hdr = try { let _ = decode_cache(prefix_bytes(enc.view_of(), 48u64).view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.Truncated {} => true, err => fail err }
+    assert r_trunc_hdr
+
+    let app = copy_bytes(enc.view_of())
+    app.push_byte(0u8)
+    let r_trail = try { let _ = decode_cache(app.view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.LengthMismatch { declared, actual } => declared == 81u64 && actual == 82u64, err => fail err }
+    assert r_trail
+    let trf = with_recomputed_header(copy_bytes(app.view_of()), VARIANT_CACHE_MAGIC, VARIANT_CACHE_VERSION, dev, src)
+    let r_trail2 = try { let _ = decode_cache(trf.view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.TrailingBytes {} => true, err => fail err }
+    assert r_trail2
+
+    let empty_count = with_recomputed_header(set_u32_in(eempty.view_of(), 48u64, 2u32), VARIANT_CACHE_MAGIC, VARIANT_CACHE_VERSION, dev, src)
+    let r_trunc_rec = try { let _ = decode_cache(empty_count.view_of(), dev, src, 4u32, 0u64)?
+        false } catch { CacheError.Truncated {} => true, err => fail err }
+    assert r_trunc_rec
+
+    let rec0 = 48u64 + 36u64
+    let rec1 = rec0 + 20u64 + 3u64
+    let dup = copy_bytes(enc.view_of())
+    for i in 0..16u64 { dup[rec1 + i] = dup[rec0 + i] }
+    let dup_fixed = with_recomputed_header(dup, VARIANT_CACHE_MAGIC, VARIANT_CACHE_VERSION, dev, src)
+    let r_dupkey = try { let _ = decode_cache(dup_fixed.view_of(), dev, src, 4u32, 100u64)?
+        false } catch { CacheError.DuplicateKey {} => true, err => fail err }
+    assert r_dupkey
+
+    let r_cap = try { let _ = decode_cache(enc.view_of(), dev, src, 1u32, 100u64)?
+        false } catch { CacheError.CapacityExceeded { count: ccount, cap } => ccount == 2u32 && cap == 1u32, err => fail err }
+    assert r_cap
+
+    let big1 = VariantCache.new(4u32, 100u64)
+    assert big1.insert(k1, [1u8, 2u8, 3u8])
+    assert big1.insert(k2, [4u8, 5u8, 6u8])
+    let eb1 = encode_cache(big1, dev, src)
+    let r_entry = try { let _ = decode_cache(eb1.view_of(), dev, src, 4u32, 2u64)?
+        false } catch { CacheError.EntryTooLarge { size, max } => size == 3u64 && max == 2u64, err => fail err }
+    assert r_entry
+    let r_budget = try { let _ = decode_cache(eb1.view_of(), dev, src, 4u32, 5u64)?
+        false } catch { CacheError.ByteBudgetExceeded { needed, budget } => needed == 6u64 && budget == 5u64, err => fail err }
+    assert r_budget
+}
+
+test "SPIR-V rejects null type and initializer ids and malformed entry padding" {
+    let bad = spv_header(0x0001_0300u32, 5u32)
+    spv_emit(mut bad, [0x0004_0020u32, 1u32, 12u32, 0u32])
+    assert (try parse_spirv(bad)) is .Err(.BoundExceeded { id: 0u32, .. })
+    let init = spv_header(0x0001_0300u32, 5u32)
+    spv_emit(mut init, [0x0005_003bu32, 1u32, 2u32, 3u32, 0u32])
+    assert (try parse_spirv(init)) is .Err(.BoundExceeded { id: 0u32, .. })
+    let padded = spv_set_word(spv_compute_no_local_size(), 9u64, 0x0100_0000u32)
+    assert (try parse_spirv(padded)) is .Err(.MalformedEntryPoint)
+}
+
+test "SPIR-V NonWritable on one member leaves the other member writable" {
+    for all_readonly in [false, true] {
+        let buf = spv_header(0x0001_0300u32, 12u32)
+        spv_emit(mut buf, [0x0004_0048u32, 2u32, 0u32, 24u32])
+        if all_readonly { spv_emit(mut buf, [0x0004_0048u32, 2u32, 1u32, 24u32]) }
+        spv_emit(mut buf, [0x0004_0047u32, 3u32, 34u32, 0u32])
+        spv_emit(mut buf, [0x0004_0047u32, 3u32, 33u32, 1u32])
+        spv_emit(mut buf, [0x0004_001eu32, 2u32, 6u32, 6u32])
+        spv_emit(mut buf, [0x0004_0020u32, 8u32, 12u32, 2u32])
+        spv_emit(mut buf, [0x0004_003bu32, 8u32, 3u32, 12u32])
+        let info = parse_spirv(buf)?
+        assert info.bindings.len() == 1u64
+        assert info.bindings[0].non_writable == all_readonly
+        let expected: SpirvDescriptorKind = if all_readonly { .StorageBufferReadOnly } else { .StorageBuffer }
+        assert info.bindings[0].kind == expected
+    }
+}
+
+test "MSL entry extraction skips arguments of attributes and incomplete parameter lists" {
+    let source = "[[kernel]] [[max_total_threads_per_threadgroup(64)]] void process_data() {}"
+    validate_msl(source, "process_data", StageMask.compute())?
+    assert (try validate_msl(source, "max_total_threads_per_threadgroup")) is .Err(.EntryPointMissing { .. })
+    assert extract_msl_entries("kernel void incomplete(uint id [[buffer(2)]]").is_empty()
+}
+
+test "DXBC rejects a chunk whose data extends beyond the container" {
+    let bytes = dxbc_one_chunk()
+    bytes.put_u32_le(44u64, 1u32)
+    assert (try validate_dxil(bytes)) is .Err(.MalformedContainer)
+    bytes.push_byte(0u8)
+    bytes.put_u32_le(24u64, bytes.len().to_u32())
+    validate_dxil(bytes)?
+}
+
+test "resource limits count descriptors in arrays across groups" {
+    let limits = LayoutOptions { limits: LayoutLimits { max_samplers: 3u32 } }
+    let samplers = e_sampler(0u32, 0u32, "bank", StageMask.fragment())
+    samplers.array_count = 4u32
+    assert (try build_bind_group_layout(0u32, [samplers.clone()], limits)) is .Err(.LimitExceeded { resource: .Samplers, count: 4u32, .. })
+    samplers.array_count = 2u32
+    let a = build_bind_group_layout(0u32, [samplers.clone()], limits)?
+    samplers.group = 1u32
+    let b = build_bind_group_layout(1u32, [samplers], limits)?
+    assert (try build_pipeline_layout([a, b], 0u32, limits)) is .Err(.LimitExceeded { resource: .Samplers, count: 4u32, .. })
+}
+
+test "mapping rejects a sampler descriptor for a uniform buffer" {
+    let layout = merge_compute_layout([e_uniform(0u32, 0u32, "data", StageMask.compute())], 0u32, LayoutOptions {})?
+    let mapping = map_pipeline_layout(layout, MetalLimits {})?
+    mapping.bindings[0].vulkan.descriptor_type = descriptor_type_of(.Sampler, false)
+    assert (try verify_mapping(mapping)) is .Err(.InvalidSlot { .. })
+}
+
+test "reflected storage formats must allow storage textures" {
+    for fmt in [gpu.TextureFormat.Rgba8UnormSrgb, gpu.TextureFormat.Rg8Uint, gpu.TextureFormat.R16Uint] {
+        let entry = e_storage_tex(0u32, 0u32, "out", StageMask.compute(), fmt, false)
+        assert !fmt.is_storage_capable()
+        assert (try merge_compute_layout([entry], 0u32, LayoutOptions {})) is .Err(.StorageTextureUnsupportedFormat { .. })
+    }
+}
+
+test "raster rejects stencil-only color attachments" {
+    let raster = ReflectedRaster { color_targets: [ColorTarget { format: .Stencil8 }] }
+    assert (try raster.validate_targets()) is .Err(.InvalidColorFormat { location: 0u32 })
+}
+
+test "cache operations tolerate maximum persisted counters" {
+    let key = gpu.CacheKey.from_u64(10u64)
+    let other = gpu.CacheKey.from_u64(11u64)
+    let cache = VariantCache.new(1u32, 0u64)
+    let blob = encode_cache(cache, 1u64, 2u64)
+    for i in 0..4u64 { blob.put_u64_le(gpu.CACHE_HEADER_BYTES + 4u64 + 8u64 * i, std.u64.MAX) }
+    let bytes = with_recomputed_header(blob, VARIANT_CACHE_MAGIC, VARIANT_CACHE_VERSION, 1u64, 2u64)
+    let recovered = decode_cache(bytes, 1u64, 2u64, 1u32, 0u64)?
+    assert recovered.get(key).is_none()
+    assert recovered.insert(key, "first")
+    assert recovered.get(key).is_some()
+    assert recovered.insert(other, "second")
+    assert !recovered.contains(key) && recovered.contains(other)
+    let stats = recovered.stats()
+    assert stats.hits == std.u64.MAX && stats.misses == std.u64.MAX
+    assert stats.inserts == std.u64.MAX && stats.evictions == std.u64.MAX
+}
+
+test "SPIR-V LocalSizeId uses specialization constant defaults" {
+    let bytes = spv_compute_local_size_id()
+    bytes.put_u32_le(4u64, 0x0001_0600u32)
+    bytes.put_u32_le(40u64, 0x0004_0032u32)
+    let info = validate_spirv_module(bytes, "main", StageMask.compute(), .Some([8u32, 4u32, 1u32]))?
+    assert info.local_size_for(1u32) == .Some([8u32, 4u32, 1u32])
+}
+
+test "array descriptor counts cannot wrap through the layout limit" {
+    let limits = LayoutOptions { limits: LayoutLimits { max_samplers: std.u32.MAX } }
+    let bank = e_sampler(0u32, 0u32, "a", StageMask.compute())
+    bank.array_count = std.u32.MAX
+    let extra = e_sampler(0u32, 1u32, "b", StageMask.compute())
+    assert (try build_bind_group_layout(0u32, [bank, extra], limits)) is .Err(.Overflow)
+}

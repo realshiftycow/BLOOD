@@ -1,0 +1,1185 @@
+/// Deterministic shader reflection: stage masks, resource kinds, std140/std430 struct layouts,
+/// validated bind-group and pipeline layouts, stage merging, and runtime bind-group checks.
+/// Pure Blood, no capabilities or FFI.
+namespace shader_reflect
+
+// ---------------------------------------------------------------------------
+// Stage masks
+// ---------------------------------------------------------------------------
+
+pub const STAGE_VERTEX_BIT: u32 = 1u32
+pub const STAGE_FRAGMENT_BIT: u32 = 2u32
+pub const STAGE_COMPUTE_BIT: u32 = 4u32
+pub const STAGE_ALL_BIT: u32 = 7u32
+
+/// A set of pipeline stages. Bit 0 vertex, bit 1 fragment, bit 2 compute.
+@derive(std.Eq, Copy, Show, std.Json)
+pub struct StageMask {
+    pub bits: u32 = 0u32
+}
+
+pub fn StageMask.empty() -> StageMask { StageMask { bits: 0u32 } }
+pub fn StageMask.vertex() -> StageMask { StageMask { bits: STAGE_VERTEX_BIT } }
+pub fn StageMask.fragment() -> StageMask { StageMask { bits: STAGE_FRAGMENT_BIT } }
+pub fn StageMask.compute() -> StageMask { StageMask { bits: STAGE_COMPUTE_BIT } }
+pub fn StageMask.all() -> StageMask { StageMask { bits: STAGE_ALL_BIT } }
+
+pub fn StageMask.union(a: StageMask, b: StageMask) -> StageMask { StageMask { bits: a.bits | b.bits } }
+pub fn StageMask.intersect(a: StageMask, b: StageMask) -> StageMask { StageMask { bits: a.bits & b.bits } }
+pub fn StageMask.contains(mask: StageMask, stage: StageMask) -> bool { (mask.bits & stage.bits) == stage.bits }
+pub fn StageMask.is_empty(mask: StageMask) -> bool { mask.bits == 0u32 }
+pub fn StageMask.stage_count(mask: StageMask) -> u32 { std.u32.popcount(mask.bits) }
+pub fn StageMask.is_single(mask: StageMask) -> bool { mask.stage_count() == 1u32 }
+
+// ---------------------------------------------------------------------------
+// Resource kinds and texture formats
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, Copy, Show, std.Json)
+pub enum BindingKind {
+    UniformBuffer
+    StorageBufferRo
+    StorageBufferRw
+    AtomicBufferU32
+    AtomicBufferI32
+    SampledTexture1D
+    SampledTexture2D
+    SampledTexture3D
+    SampledTexture2DArray
+    SampledTextureCube
+    DepthTexture2D
+    DepthTexture2DArray
+    StorageTexture2D
+    StorageTexture3D
+    StorageTexture2DArray
+    Sampler
+    ComparisonSampler
+}
+
+pub fn BindingKind.code(kind: BindingKind) -> u32 {
+    match kind {
+        .UniformBuffer => 0u32
+        .StorageBufferRo => 1u32
+        .StorageBufferRw => 2u32
+        .AtomicBufferU32 => 3u32
+        .AtomicBufferI32 => 4u32
+        .SampledTexture1D => 5u32
+        .SampledTexture2D => 6u32
+        .SampledTexture3D => 7u32
+        .SampledTexture2DArray => 8u32
+        .SampledTextureCube => 9u32
+        .DepthTexture2D => 10u32
+        .DepthTexture2DArray => 11u32
+        .StorageTexture2D => 12u32
+        .StorageTexture3D => 13u32
+        .StorageTexture2DArray => 14u32
+        .Sampler => 15u32
+        .ComparisonSampler => 16u32
+    }
+}
+
+pub fn BindingKind.is_buffer(kind: BindingKind) -> bool {
+    match kind {
+        .UniformBuffer | .StorageBufferRo | .StorageBufferRw | .AtomicBufferU32 | .AtomicBufferI32 => true
+        .SampledTexture1D | .SampledTexture2D | .SampledTexture3D | .SampledTexture2DArray
+            | .SampledTextureCube | .DepthTexture2D | .DepthTexture2DArray
+            | .StorageTexture2D | .StorageTexture3D | .StorageTexture2DArray
+            | .Sampler | .ComparisonSampler => false
+    }
+}
+
+pub fn BindingKind.is_uniform(kind: BindingKind) -> bool {
+    match kind {
+        .UniformBuffer => true
+        .StorageBufferRo | .StorageBufferRw | .AtomicBufferU32 | .AtomicBufferI32
+            | .SampledTexture1D | .SampledTexture2D | .SampledTexture3D | .SampledTexture2DArray
+            | .SampledTextureCube | .DepthTexture2D | .DepthTexture2DArray
+            | .StorageTexture2D | .StorageTexture3D | .StorageTexture2DArray
+            | .Sampler | .ComparisonSampler => false
+    }
+}
+
+pub fn BindingKind.is_storage_buffer(kind: BindingKind) -> bool {
+    match kind {
+        .StorageBufferRo | .StorageBufferRw => true
+        .UniformBuffer | .AtomicBufferU32 | .AtomicBufferI32
+            | .SampledTexture1D | .SampledTexture2D | .SampledTexture3D | .SampledTexture2DArray
+            | .SampledTextureCube | .DepthTexture2D | .DepthTexture2DArray
+            | .StorageTexture2D | .StorageTexture3D | .StorageTexture2DArray
+            | .Sampler | .ComparisonSampler => false
+    }
+}
+
+pub fn BindingKind.is_atomic(kind: BindingKind) -> bool {
+    match kind {
+        .AtomicBufferU32 | .AtomicBufferI32 => true
+        .UniformBuffer | .StorageBufferRo | .StorageBufferRw
+            | .SampledTexture1D | .SampledTexture2D | .SampledTexture3D | .SampledTexture2DArray
+            | .SampledTextureCube | .DepthTexture2D | .DepthTexture2DArray
+            | .StorageTexture2D | .StorageTexture3D | .StorageTexture2DArray
+            | .Sampler | .ComparisonSampler => false
+    }
+}
+
+pub fn BindingKind.is_sampled_texture(kind: BindingKind) -> bool {
+    match kind {
+        .SampledTexture1D | .SampledTexture2D | .SampledTexture3D | .SampledTexture2DArray | .SampledTextureCube => true
+        .UniformBuffer | .StorageBufferRo | .StorageBufferRw | .AtomicBufferU32 | .AtomicBufferI32
+            | .DepthTexture2D | .DepthTexture2DArray
+            | .StorageTexture2D | .StorageTexture3D | .StorageTexture2DArray
+            | .Sampler | .ComparisonSampler => false
+    }
+}
+
+pub fn BindingKind.is_depth_texture(kind: BindingKind) -> bool {
+    match kind {
+        .DepthTexture2D | .DepthTexture2DArray => true
+        .UniformBuffer | .StorageBufferRo | .StorageBufferRw | .AtomicBufferU32 | .AtomicBufferI32
+            | .SampledTexture1D | .SampledTexture2D | .SampledTexture3D | .SampledTexture2DArray
+            | .SampledTextureCube | .StorageTexture2D | .StorageTexture3D | .StorageTexture2DArray
+            | .Sampler | .ComparisonSampler => false
+    }
+}
+
+pub fn BindingKind.is_storage_texture(kind: BindingKind) -> bool {
+    match kind {
+        .StorageTexture2D | .StorageTexture3D | .StorageTexture2DArray => true
+        .UniformBuffer | .StorageBufferRo | .StorageBufferRw | .AtomicBufferU32 | .AtomicBufferI32
+            | .SampledTexture1D | .SampledTexture2D | .SampledTexture3D | .SampledTexture2DArray
+            | .SampledTextureCube | .DepthTexture2D | .DepthTexture2DArray
+            | .Sampler | .ComparisonSampler => false
+    }
+}
+
+pub fn BindingKind.is_texture(kind: BindingKind) -> bool {
+    kind.is_sampled_texture() || kind.is_depth_texture() || kind.is_storage_texture()
+}
+
+pub fn BindingKind.is_sampler(kind: BindingKind) -> bool {
+    match kind {
+        .Sampler | .ComparisonSampler => true
+        .UniformBuffer | .StorageBufferRo | .StorageBufferRw | .AtomicBufferU32 | .AtomicBufferI32
+            | .SampledTexture1D | .SampledTexture2D | .SampledTexture3D | .SampledTexture2DArray
+            | .SampledTextureCube | .DepthTexture2D | .DepthTexture2DArray
+            | .StorageTexture2D | .StorageTexture3D | .StorageTexture2DArray => false
+    }
+}
+
+/// Uniform buffers, read-only storage buffers, sampled/depth textures, and samplers are read-only.
+/// Storage textures and read-write/atomic storage buffers are writable.
+pub fn BindingKind.is_readonly(kind: BindingKind) -> bool {
+    match kind {
+        .UniformBuffer | .StorageBufferRo
+            | .SampledTexture1D | .SampledTexture2D | .SampledTexture3D | .SampledTexture2DArray
+            | .SampledTextureCube | .DepthTexture2D | .DepthTexture2DArray
+            | .Sampler | .ComparisonSampler => true
+        .StorageBufferRw | .AtomicBufferU32 | .AtomicBufferI32
+            | .StorageTexture2D | .StorageTexture3D | .StorageTexture2DArray => false
+    }
+}
+
+pub fn BindingKind.is_writable(kind: BindingKind) -> bool {
+    !kind.is_readonly()
+}
+
+/// Stable numeric code for every `gpu.TextureFormat` variant (used in layout fingerprints).
+pub fn texture_format_code(f: gpu.TextureFormat) -> u32 {
+    match f {
+        .R8Unorm => 0u32
+        .Rg8Uint => 1u32
+        .R16Float => 2u32
+        .Rgba8Unorm => 3u32
+        .Rgba8UnormSrgb => 4u32
+        .Bgra8Unorm => 5u32
+        .Bgra8UnormSrgb => 6u32
+        .Rgba16Float => 7u32
+        .Rgba32Float => 8u32
+        .Depth32Float => 9u32
+        .Rg8Unorm => 10u32
+        .R16Uint => 11u32
+        .Rg16Float => 12u32
+        .Rgba16Uint => 13u32
+        .R32Float => 14u32
+        .R32Uint => 15u32
+        .R32Sint => 16u32
+        .Rg32Float => 17u32
+        .Rg32Uint => 18u32
+        .Rgba32Uint => 19u32
+        .Rgb10A2Unorm => 20u32
+        .Rg11B10Float => 21u32
+        .Depth16Unorm => 22u32
+        .Stencil8 => 23u32
+        .Depth32FloatStencil8 => 24u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// std140 / std430 struct layouts
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, Copy)
+pub enum LayoutRule { Std140, Std430 }
+
+@derive(std.Eq, Copy)
+pub enum ElemType {
+    F32, U32, I32,
+    Vec2, Vec3, Vec4,
+    UVec2, UVec3, UVec4,
+    IVec2, IVec3, IVec4,
+    Mat3, Mat4,
+}
+
+@derive(std.Eq, Copy)
+pub enum FieldType {
+    F32, U32, I32,
+    Vec2, Vec3, Vec4,
+    UVec2, UVec3, UVec4,
+    IVec2, IVec3, IVec4,
+    Mat3, Mat4,
+    Array { elem: ElemType, count: u32 },
+}
+
+@derive(std.Eq)
+pub struct FieldDesc {
+    pub name: str
+    pub ty: FieldType
+}
+
+@derive(std.Eq)
+pub struct FieldLayout {
+    pub name: str
+    pub ty: FieldType
+    pub offset: u32
+    pub size: u32
+    pub align: u32
+    pub array_stride: u32
+    pub pad_before: u32
+}
+
+@derive(std.Eq)
+pub struct StructDesc {
+    pub name: str
+    pub rule: LayoutRule
+    pub fields: Vec<FieldLayout>
+    pub size: u32
+    pub align: u32
+    pub stride: u32
+    pub padding: u32
+}
+
+@derive(std.Eq)
+pub enum LayoutError {
+    EmptyStruct
+    EmptyStructName
+    EmptyFieldName { index: u32 }
+    DuplicateField { name: str }
+    ZeroArrayCount { name: str }
+    Overflow
+    InvalidAlignment { field_offset: u32, align: u32 }
+    DuplicateBinding { group: u32, binding: u32 }
+    DuplicateGroup { group: u32 }
+    GroupMismatch { group: u32, entry_group: u32 }
+    EmptyStageMask { group: u32, binding: u32 }
+    ZeroArrayCountBinding { group: u32, binding: u32 }
+    DynamicOffsetOnNonBuffer { group: u32, binding: u32 }
+    ReadOnlyWritable { group: u32, binding: u32 }
+    WritableStorageInVertex { group: u32, binding: u32 }
+    StorageTextureMissingFormat { group: u32, binding: u32 }
+    StorageTextureDepthFormat { group: u32, binding: u32 }
+    StorageTextureUnsupportedFormat { group: u32, binding: u32 }
+    FormatOnNonTexture { group: u32, binding: u32 }
+    InvalidStageMask { group: u32, binding: u32 }
+    DynamicOffsetArray { group: u32, binding: u32 }
+    FieldSizeMismatch { name: str, expected: u32, actual: u32 }
+    FieldStrideMismatch { name: str, expected: u32, actual: u32 }
+    FieldOverlap { name: str }
+    StructSizeMismatch { size: u32, expected: u32 }
+    InvalidStride { group: u32, binding: u32 }
+    UnalignedBindingSize { group: u32, binding: u32, min_binding_size: u64, struct_stride: u64 }
+    StageConflict { group: u32, binding: u32, what: StageConflict }
+    LimitExceeded { resource: LimitKind, count: u32, max: u32 }
+    PushConstantUnaligned { size: u32 }
+}
+
+@derive(std.Eq, Copy)
+pub enum StageConflict {
+    Kind
+    Format
+    Stride
+    BindingSize
+    DynamicOffset
+    Access
+    ArrayCount
+    Name
+}
+
+@derive(std.Eq, Copy)
+pub enum LimitKind {
+    Groups
+    BindingsPerGroup
+    StorageBuffers
+    UniformBuffers
+    DynamicOffsets
+    SampledTextures
+    StorageTextures
+    Samplers
+    PushConstants
+}
+
+priv fn align_up_or_overflow(value: u64, align: u64) -> u64 fails { LayoutError } {
+    match gpu.align_up_u64(value, align) {
+        .Some(v) => v
+        .None => fail LayoutError.Overflow
+    }
+}
+
+priv fn align_up_or_invalid(value: u64, align: u64, field_offset: u32) -> u32 fails { LayoutError } {
+    match gpu.align_up_u64(value, align) {
+        .Some(v) => {
+            if v > 4294967295u64 { fail LayoutError.Overflow }
+            v.to_u32()
+        }
+        .None => fail LayoutError.InvalidAlignment { field_offset, align: align.to_u32() }
+    }
+}
+
+priv fn elem_align(e: ElemType) -> u32 {
+    match e {
+        .F32 | .U32 | .I32 => 4u32
+        .Vec2 | .UVec2 | .IVec2 => 8u32
+        .Vec3 | .UVec3 | .IVec3 | .Vec4 | .UVec4 | .IVec4 | .Mat3 | .Mat4 => 16u32
+    }
+}
+
+priv fn elem_size(e: ElemType) -> u32 {
+    match e {
+        .F32 | .U32 | .I32 => 4u32
+        .Vec2 | .UVec2 | .IVec2 => 8u32
+        .Vec3 | .UVec3 | .IVec3 => 12u32
+        .Vec4 | .UVec4 | .IVec4 => 16u32
+        .Mat3 => 48u32
+        .Mat4 => 64u32
+    }
+}
+
+pub fn FieldType.as_elem(ty: FieldType) -> Option<ElemType> {
+    match ty {
+        .F32 => .Some(.F32)
+        .U32 => .Some(.U32)
+        .I32 => .Some(.I32)
+        .Vec2 => .Some(.Vec2)
+        .Vec3 => .Some(.Vec3)
+        .Vec4 => .Some(.Vec4)
+        .UVec2 => .Some(.UVec2)
+        .UVec3 => .Some(.UVec3)
+        .UVec4 => .Some(.UVec4)
+        .IVec2 => .Some(.IVec2)
+        .IVec3 => .Some(.IVec3)
+        .IVec4 => .Some(.IVec4)
+        .Mat3 => .Some(.Mat3)
+        .Mat4 => .Some(.Mat4)
+        .Array { .. } => .None
+    }
+}
+
+pub fn FieldType.align_of(ty: FieldType, rule: LayoutRule) -> u32 {
+    if ty is .Array { elem, .. } {
+        let a = elem_align(elem)
+        return if rule is .Std140 { align_up_or_invalid(a.to_u64(), 16u64, 0u32) ?? 16u32 } else { a }
+    }
+    if ty.as_elem() is .Some(e) { return elem_align(e) }
+    4u32
+}
+
+pub fn FieldType.array_stride_of(ty: FieldType, rule: LayoutRule) -> u32 {
+    if ty is .Array { elem, .. } {
+        let a = ty.align_of(rule)
+        let sz = elem_size(elem)
+        return align_up_or_invalid(sz.to_u64(), a.to_u64(), 0u32) ?? sz
+    }
+    0u32
+}
+
+pub fn FieldType.size_of(ty: FieldType, rule: LayoutRule) -> u32 fails { LayoutError } {
+    let size = field_size64(ty, rule)
+    if size > 4294967295u64 { fail LayoutError.Overflow }
+    size.to_u32()
+}
+
+priv fn field_size64(ty: FieldType, rule: LayoutRule) -> u64 {
+    if ty is .Array { count, .. } {
+        return ty.array_stride_of(rule).to_u64() * count.to_u64()
+    }
+    if ty.as_elem() is .Some(e) { return elem_size(e).to_u64() }
+    0u64
+}
+
+/// Compute exact std140/std430 offsets, sizes, alignment and padding.
+pub fn StructDesc.build(name: str, rule: LayoutRule, specs: [FieldDesc]) -> StructDesc fails { LayoutError } {
+    if std.text.len(name) == 0u64 { fail LayoutError.EmptyStructName }
+    if specs.len() == 0u64 { fail LayoutError.EmptyStruct }
+    let fields: Vec<FieldLayout> = []
+    let cursor: u64 = 0u64
+    let max_align: u32 = if rule is .Std140 { 16u32 } else { 1u32 }
+    for si in 0..specs.len() {
+        let spec = specs[si]
+        if std.text.len(spec.name) == 0u64 { fail LayoutError.EmptyFieldName { index: si.to_u32() } }
+        for i in 0..fields.len() {
+            if fields[i].name == spec.name {
+                fail LayoutError.DuplicateField { name: spec.name.clone() }
+            }
+        }
+        if spec.ty is .Array { count, .. } {
+            if count == 0u32 { fail LayoutError.ZeroArrayCount { name: spec.name.clone() } }
+        }
+        let a = spec.ty.align_of(rule)
+        if !gpu.is_pow2_u64(a.to_u64()) {
+            fail LayoutError.InvalidAlignment { field_offset: cursor.to_u32(), align: a }
+        }
+        let stride = spec.ty.array_stride_of(rule)
+        if stride != 0u32 && (stride % a) != 0u32 {
+            fail LayoutError.InvalidAlignment { field_offset: cursor.to_u32(), align: stride }
+        }
+        let sz = field_size64(spec.ty, rule)
+        let off = match gpu.align_up_u64(cursor, a.to_u64()) {
+            .Some(v) => v
+            .None => fail LayoutError.Overflow
+        }
+        if off + sz > 4294967295u64 { fail LayoutError.Overflow }
+        if spec.ty is .Array { count, .. } {
+            if stride.to_u64() * count.to_u64() > 4294967295u64 { fail LayoutError.Overflow }
+        }
+        let pad_before = (off - cursor).to_u32()
+        if a > max_align { max_align = a }
+        fields.push(FieldLayout {
+            name: spec.name.clone()
+            ty: spec.ty
+            offset: off.to_u32()
+            size: sz.to_u32()
+            align: a
+            array_stride: stride
+            pad_before
+        })
+        cursor = off + sz
+    }
+    let align = if rule is .Std140 {
+        align_up_or_invalid(max_align.to_u64(), 16u64, cursor.to_u32())?
+    } else {
+        max_align
+    }
+    if !gpu.is_pow2_u64(align.to_u64()) {
+        fail LayoutError.InvalidAlignment { field_offset: cursor.to_u32(), align }
+    }
+    let size64 = align_up_or_overflow(cursor, align.to_u64())?
+    if size64 > 4294967295u64 { fail LayoutError.Overflow }
+    let trailing = size64 - cursor
+    let padding = trailing.to_u32()
+    StructDesc {
+        name: name.clone()
+        rule
+        fields: move fields
+        size: size64.to_u32()
+        align
+        stride: size64.to_u32()
+        padding
+    }
+}
+
+/// Validate a StructDesc, including manual layouts: exact rule-dependent field alignment,
+/// array stride, size and padding, struct alignment/size, ascending non-overlapping offsets and
+/// unique non-empty struct and field names.
+pub fn StructDesc.verify(s: StructDesc) -> () fails { LayoutError } {
+    if std.text.len(s.name) == 0u64 { fail LayoutError.EmptyStructName }
+    if s.fields.len() == 0u64 { fail LayoutError.EmptyStruct }
+    if !gpu.is_pow2_u64(s.align.to_u64()) {
+        fail LayoutError.InvalidAlignment { field_offset: s.size, align: s.align }
+    }
+    if s.size % s.align != 0u32 { fail LayoutError.InvalidAlignment { field_offset: s.size, align: s.align } }
+    if s.stride != s.size { fail LayoutError.InvalidAlignment { field_offset: s.stride, align: s.align } }
+    let expected_max_align = if s.rule is .Std140 { 16u32 } else { 1u32 }
+    let max_end = 0u32
+    for fi in 0..s.fields.len() {
+        let f = s.fields[fi]
+        if std.text.len(f.name) == 0u64 { fail LayoutError.EmptyFieldName { index: fi.to_u32() } }
+        let expected_align = f.ty.align_of(s.rule)
+        if !gpu.is_pow2_u64(f.align.to_u64()) {
+            fail LayoutError.InvalidAlignment { field_offset: f.offset, align: f.align }
+        }
+        if f.align != expected_align { fail LayoutError.InvalidAlignment { field_offset: f.offset, align: f.align } }
+        if f.offset % f.align != 0u32 { fail LayoutError.InvalidAlignment { field_offset: f.offset, align: f.align } }
+        if f.ty is .Array { count, .. } {
+            if count == 0u32 { fail LayoutError.ZeroArrayCount { name: f.name.clone() } }
+            let expected_stride = f.ty.array_stride_of(s.rule)
+            if f.array_stride != expected_stride {
+                fail LayoutError.FieldStrideMismatch { name: f.name.clone(), expected: expected_stride, actual: f.array_stride }
+            }
+        } else if f.array_stride != 0u32 {
+            fail LayoutError.FieldStrideMismatch { name: f.name.clone(), expected: 0u32, actual: f.array_stride }
+        }
+        let expected_size64 = field_size64(f.ty, s.rule)
+        if expected_size64 > 4294967295u64 { fail LayoutError.Overflow }
+        let expected_size = expected_size64.to_u32()
+        if f.size == 0u32 { fail LayoutError.ZeroArrayCount { name: f.name.clone() } }
+        if f.size != expected_size {
+            fail LayoutError.FieldSizeMismatch { name: f.name.clone(), expected: expected_size, actual: f.size }
+        }
+        if f.offset > std.u32.MAX - f.size { fail LayoutError.Overflow }
+        let fend = f.offset + f.size
+        if fend > s.size { fail LayoutError.Overflow }
+        if fi > 0u64 && f.offset < max_end { fail LayoutError.FieldOverlap { name: f.name.clone() } }
+        for j in 0..fi {
+            let g = s.fields[j]
+            if g.name == f.name { fail LayoutError.DuplicateField { name: f.name.clone() } }
+            if f.offset < g.offset + g.size && g.offset < fend {
+                fail LayoutError.FieldOverlap { name: f.name.clone() }
+            }
+        }
+        if fend > max_end { max_end = fend }
+        if expected_align > expected_max_align { expected_max_align = expected_align }
+    }
+    let expected_align = if s.rule is .Std140 {
+        align_up_or_invalid(expected_max_align.to_u64(), 16u64, s.size)?
+    } else {
+        expected_max_align
+    }
+    if s.align != expected_align { fail LayoutError.InvalidAlignment { field_offset: s.size, align: s.align } }
+    let expected_size64 = align_up_or_overflow(max_end.to_u64(), s.align.to_u64())?
+    if expected_size64 > 4294967295u64 { fail LayoutError.Overflow }
+    if s.size != expected_size64.to_u32() {
+        fail LayoutError.StructSizeMismatch { size: s.size, expected: expected_size64.to_u32() }
+    }
+}
+
+pub fn StructDesc.field(s: StructDesc, name: str) -> Option<FieldLayout> {
+    for i in 0..s.fields.len() {
+        let f = s.fields[i]
+        if f.name == name {
+            return .Some(FieldLayout {
+                name: f.name.clone()
+                ty: f.ty
+                offset: f.offset
+                size: f.size
+                align: f.align
+                array_stride: f.array_stride
+                pad_before: f.pad_before
+            })
+        }
+    }
+    .None
+}
+
+pub fn StructDesc.offset_of(s: StructDesc, name: str) -> Option<u32> {
+    for i in 0..s.fields.len() {
+        if s.fields[i].name == name { return .Some(s.fields[i].offset) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Bindings, limits and validation
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq)
+pub struct BindingEntry {
+    pub group: u32 = 0u32
+    pub binding: u32 = 0u32
+    pub name: str = ""
+    pub kind: BindingKind = .UniformBuffer
+    pub stages: StageMask = StageMask { bits: 0u32 }
+    pub min_binding_size: u64 = 0u64
+    pub struct_stride: u64 = 0u64
+    pub tex_format: Option<gpu.TextureFormat> = .None
+    pub is_read: bool = true
+    pub is_write: bool = false
+    pub has_dynamic_offset: bool = false
+    pub array_count: u32 = 1u32
+}
+
+@derive(std.Eq, Copy)
+pub struct LayoutLimits {
+    pub max_groups: u32 = 4u32
+    pub max_bindings_per_group: u32 = 32u32
+    pub max_storage_buffers: u32 = 8u32
+    pub max_uniform_buffers: u32 = 12u32
+    pub max_dynamic_offsets: u32 = 4u32
+    pub max_sampled_textures: u32 = 16u32
+    pub max_storage_textures: u32 = 4u32
+    pub max_samplers: u32 = 16u32
+    pub max_push_constant_bytes: u32 = 128u32
+}
+
+@derive(std.Eq, Copy)
+pub struct LayoutOptions {
+    pub limits: LayoutLimits = LayoutLimits {}
+    pub allow_writable_in_vertex: bool = false
+}
+
+@derive(std.Eq)
+pub struct BindGroupLayout {
+    pub group: u32
+    pub entries: Vec<BindingEntry>
+    pub fingerprint: gpu.CacheKey
+}
+
+@derive(std.Eq)
+pub struct PipelineLayout {
+    pub groups: Vec<BindGroupLayout>
+    pub push_constant_size: u32
+    pub fingerprint: gpu.CacheKey
+}
+
+@derive(Copy)
+priv struct LimitCounts {
+    priv groups: u32 = 0u32
+    priv bindings: u32 = 0u32
+    priv storage_buffers: u32 = 0u32
+    priv uniform_buffers: u32 = 0u32
+    priv dynamic_offsets: u32 = 0u32
+    priv sampled_textures: u32 = 0u32
+    priv storage_textures: u32 = 0u32
+    priv samplers: u32 = 0u32
+}
+
+priv fn put_u32(mut v: std.bytes.Bytes, x: u32) { v.push_u32_le(x) }
+priv fn put_u64(mut v: std.bytes.Bytes, x: u64) { v.push_u64_le(x) }
+priv fn put_bool(mut v: std.bytes.Bytes, x: bool) { v.push_byte(if x { 1u8 } else { 0u8 }) }
+
+priv fn put_str(mut v: std.bytes.Bytes, s: str) -> () fails { LayoutError } {
+    let len = std.text.len(s)
+    if len > 4294967295u64 { fail LayoutError.Overflow }
+    v.push_u32_le(len.to_u32())
+    v.push_str(s)
+}
+
+priv fn hash_layout_bytes(v: std.bytes.Bytes) -> gpu.CacheKey {
+    gpu.CacheKey.hash_bytes(v.view_of())
+}
+
+priv fn put_stage_mask(mut v: std.bytes.Bytes, s: StageMask) { put_u32(mut v, s.bits) }
+
+priv fn put_entry(mut v: std.bytes.Bytes, e: BindingEntry) -> () fails { LayoutError } {
+    put_u32(mut v, e.group)
+    put_u32(mut v, e.binding)
+    put_str(mut v, e.name)?
+    put_u32(mut v, e.kind.code())
+    put_stage_mask(mut v, e.stages)
+    put_u64(mut v, e.min_binding_size)
+    put_u64(mut v, e.struct_stride)
+    match e.tex_format {
+        .Some(f) => {
+            v.push_byte(1u8)
+            v.push_u32_le(texture_format_code(f))
+        }
+        .None => v.push_byte(0u8)
+    }
+    put_bool(mut v, e.is_read)
+    put_bool(mut v, e.is_write)
+    put_bool(mut v, e.has_dynamic_offset)
+    put_u32(mut v, e.array_count)
+}
+
+priv fn count_entry(mut c: LimitCounts, e: BindingEntry) fails { LayoutError } {
+    // One binding coordinate can occupy multiple resource slots.
+    let n = e.array_count
+    try {
+        c.bindings = std.u32.checked_add(c.bindings, 1u32)?
+        if e.kind.is_uniform() { c.uniform_buffers = std.u32.checked_add(c.uniform_buffers, n)? }
+        if e.kind.is_storage_buffer() || e.kind.is_atomic() { c.storage_buffers = std.u32.checked_add(c.storage_buffers, n)? }
+        if e.kind.is_sampled_texture() || e.kind.is_depth_texture() { c.sampled_textures = std.u32.checked_add(c.sampled_textures, n)? }
+        if e.kind.is_storage_texture() { c.storage_textures = std.u32.checked_add(c.storage_textures, n)? }
+        if e.kind.is_sampler() { c.samplers = std.u32.checked_add(c.samplers, n)? }
+        if e.has_dynamic_offset { c.dynamic_offsets = std.u32.checked_add(c.dynamic_offsets, 1u32)? }
+    } catch { std.Overflow {} => fail LayoutError.Overflow }
+}
+
+priv fn check_counts(c: LimitCounts, limits: LayoutLimits) -> () fails { LayoutError } {
+    if c.groups > limits.max_groups {
+        fail LayoutError.LimitExceeded { resource: .Groups, count: c.groups, max: limits.max_groups }
+    }
+    if c.bindings > limits.max_bindings_per_group {
+        fail LayoutError.LimitExceeded { resource: .BindingsPerGroup, count: c.bindings, max: limits.max_bindings_per_group }
+    }
+    if c.storage_buffers > limits.max_storage_buffers {
+        fail LayoutError.LimitExceeded { resource: .StorageBuffers, count: c.storage_buffers, max: limits.max_storage_buffers }
+    }
+    if c.uniform_buffers > limits.max_uniform_buffers {
+        fail LayoutError.LimitExceeded { resource: .UniformBuffers, count: c.uniform_buffers, max: limits.max_uniform_buffers }
+    }
+    if c.dynamic_offsets > limits.max_dynamic_offsets {
+        fail LayoutError.LimitExceeded { resource: .DynamicOffsets, count: c.dynamic_offsets, max: limits.max_dynamic_offsets }
+    }
+    if c.sampled_textures > limits.max_sampled_textures {
+        fail LayoutError.LimitExceeded { resource: .SampledTextures, count: c.sampled_textures, max: limits.max_sampled_textures }
+    }
+    if c.storage_textures > limits.max_storage_textures {
+        fail LayoutError.LimitExceeded { resource: .StorageTextures, count: c.storage_textures, max: limits.max_storage_textures }
+    }
+    if c.samplers > limits.max_samplers {
+        fail LayoutError.LimitExceeded { resource: .Samplers, count: c.samplers, max: limits.max_samplers }
+    }
+}
+
+priv fn validate_entry(e: BindingEntry, options: LayoutOptions) -> () fails { LayoutError } {
+    if e.stages.is_empty() { fail LayoutError.EmptyStageMask { group: e.group, binding: e.binding } }
+    if (e.stages.bits | STAGE_ALL_BIT) != STAGE_ALL_BIT {
+        fail LayoutError.InvalidStageMask { group: e.group, binding: e.binding }
+    }
+    if e.array_count == 0u32 { fail LayoutError.ZeroArrayCountBinding { group: e.group, binding: e.binding } }
+    if e.has_dynamic_offset && !e.kind.is_buffer() {
+        fail LayoutError.DynamicOffsetOnNonBuffer { group: e.group, binding: e.binding }
+    }
+    if e.has_dynamic_offset && e.array_count > 1u32 {
+        fail LayoutError.DynamicOffsetArray { group: e.group, binding: e.binding }
+    }
+    if e.kind.is_readonly() && (!e.is_read || e.is_write) {
+        fail LayoutError.ReadOnlyWritable { group: e.group, binding: e.binding }
+    }
+    if e.kind.is_writable() && !e.is_write {
+        fail LayoutError.ReadOnlyWritable { group: e.group, binding: e.binding }
+    }
+    if e.kind.is_writable() && e.stages.contains(StageMask.vertex()) && !options.allow_writable_in_vertex {
+        fail LayoutError.WritableStorageInVertex { group: e.group, binding: e.binding }
+    }
+    if e.kind.is_storage_texture() {
+        match e.tex_format {
+            .None => fail LayoutError.StorageTextureMissingFormat { group: e.group, binding: e.binding }
+            .Some(f) => {
+                if f.is_depth_stencil() {
+                    fail LayoutError.StorageTextureDepthFormat { group: e.group, binding: e.binding }
+                }
+                if !f.is_storage_capable() || f is .Bgra8Unorm {
+                    fail LayoutError.StorageTextureUnsupportedFormat { group: e.group, binding: e.binding }
+                }
+            }
+        }
+    }
+    if e.tex_format is .Some(_) && !e.kind.is_texture() {
+        fail LayoutError.FormatOnNonTexture { group: e.group, binding: e.binding }
+    }
+    if e.kind.is_buffer() {
+        if e.struct_stride != 0u64 && (e.struct_stride % 4u64) != 0u64 {
+            fail LayoutError.InvalidStride { group: e.group, binding: e.binding }
+        }
+        if e.min_binding_size != 0u64 && e.struct_stride != 0u64 {
+            if e.min_binding_size < e.struct_stride || (e.min_binding_size % e.struct_stride) != 0u64 {
+                fail LayoutError.UnalignedBindingSize {
+                    group: e.group
+                    binding: e.binding
+                    min_binding_size: e.min_binding_size
+                    struct_stride: e.struct_stride
+                }
+            }
+        }
+    }
+}
+
+pub fn build_bind_group_layout(group: u32, entries: [BindingEntry], options: LayoutOptions) -> BindGroupLayout fails { LayoutError } {
+    if group >= options.limits.max_groups {
+        let count = if group == 4294967295u32 { group } else { group + 1u32 }
+        fail LayoutError.LimitExceeded { resource: .Groups, count, max: options.limits.max_groups }
+    }
+    let sorted: Vec<BindingEntry> = Vec.with_capacity<BindingEntry>(entries.len())
+    for e in entries {
+        if e.group != group {
+            fail LayoutError.GroupMismatch { group, entry_group: e.group }
+        }
+        sorted.push(e.clone())
+    }
+    sorted.sort_by(|a, b| {
+        if a.binding < b.binding { .Less }
+        else if a.binding > b.binding { .Greater }
+        else { .Equal }
+    })
+    for i in 1..sorted.len() {
+        if sorted[i].binding == sorted[i - 1u64].binding {
+            fail LayoutError.DuplicateBinding { group, binding: sorted[i].binding }
+        }
+    }
+    let counts = LimitCounts { groups: 1u32 }
+    for e in sorted {
+        validate_entry(e, options)?
+        count_entry(mut counts, e)?
+    }
+    check_counts(counts, options.limits)?
+    if sorted.len() > 4294967295u64 { fail LayoutError.Overflow }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("SRBG1")
+    put_u32(mut bytes, group)
+    put_u32(mut bytes, sorted.len().to_u32())
+    for e in sorted { put_entry(mut bytes, e)? }
+    let fingerprint = hash_layout_bytes(bytes)
+    BindGroupLayout { group, entries: move sorted, fingerprint }
+}
+
+pub fn build_pipeline_layout(groups: [BindGroupLayout], push_constant_size: u32, options: LayoutOptions) -> PipelineLayout fails { LayoutError } {
+    if push_constant_size % 4u32 != 0u32 {
+        fail LayoutError.PushConstantUnaligned { size: push_constant_size }
+    }
+    if push_constant_size > options.limits.max_push_constant_bytes {
+        fail LayoutError.LimitExceeded {
+            resource: .PushConstants
+            count: push_constant_size
+            max: options.limits.max_push_constant_bytes
+        }
+    }
+    if groups.len() > 4294967295u64 { fail LayoutError.Overflow }
+    let canonical: Vec<BindGroupLayout> = Vec.with_capacity<BindGroupLayout>(groups.len())
+    let aggregate = LimitCounts { groups: groups.len().to_u32() }
+    for g in groups {
+        let rebuilt = build_bind_group_layout(g.group, g.entries, options)?
+        for e in rebuilt.entries { count_entry(mut aggregate, e)? }
+        canonical.push(rebuilt)
+    }
+    canonical.sort_by(|a, b| {
+        if a.group < b.group { .Less }
+        else if a.group > b.group { .Greater }
+        else { .Equal }
+    })
+    for i in 1..canonical.len() {
+        if canonical[i].group == canonical[i - 1u64].group {
+            fail LayoutError.DuplicateGroup { group: canonical[i].group }
+        }
+    }
+    // Bindings are limited per group; the pipeline total counts the largest group's bindings.
+    let max_group_bindings = 0u32
+    for g in canonical {
+        if g.entries.len().to_u32() > max_group_bindings {
+            max_group_bindings = g.entries.len().to_u32()
+        }
+    }
+    let totals = LimitCounts {
+        groups: aggregate.groups
+        bindings: max_group_bindings
+        storage_buffers: aggregate.storage_buffers
+        uniform_buffers: aggregate.uniform_buffers
+        dynamic_offsets: aggregate.dynamic_offsets
+        sampled_textures: aggregate.sampled_textures
+        storage_textures: aggregate.storage_textures
+        samplers: aggregate.samplers
+    }
+    check_counts(totals, options.limits)?
+    if canonical.len() > 4294967295u64 { fail LayoutError.Overflow }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("SRPL1")
+    put_u32(mut bytes, push_constant_size)
+    put_u32(mut bytes, canonical.len().to_u32())
+    for g in canonical {
+        put_u32(mut bytes, g.group)
+        put_u64(mut bytes, g.fingerprint.lo)
+        put_u64(mut bytes, g.fingerprint.hi)
+    }
+    let fingerprint = hash_layout_bytes(bytes)
+    PipelineLayout { groups: move canonical, push_constant_size, fingerprint }
+}
+
+pub fn pipeline_layout_from_entries(entries: Vec<BindingEntry>, push_constant_size: u32, options: LayoutOptions) -> PipelineLayout fails { LayoutError } {
+    let group_ids: Vec<u32> = []
+    for e in entries {
+        if !group_ids.contains(e.group) { group_ids.push(e.group) }
+    }
+    group_ids.sort()
+    let groups: Vec<BindGroupLayout> = Vec.with_capacity<BindGroupLayout>(group_ids.len())
+    for gid in group_ids {
+        let group_entries: Vec<BindingEntry> = []
+        for e in entries {
+            if e.group == gid { group_entries.push(e.clone()) }
+        }
+        groups.push(build_bind_group_layout(gid, group_entries, options)?)
+    }
+    build_pipeline_layout(groups, push_constant_size, options)?
+}
+
+priv fn entry_compatible(a: BindingEntry, b: BindingEntry) -> () fails { LayoutError } {
+    if a.kind != b.kind { fail LayoutError.StageConflict { group: a.group, binding: a.binding, what: .Kind } }
+    if a.tex_format != b.tex_format { fail LayoutError.StageConflict { group: a.group, binding: a.binding, what: .Format } }
+    if a.struct_stride != b.struct_stride { fail LayoutError.StageConflict { group: a.group, binding: a.binding, what: .Stride } }
+    if a.min_binding_size != b.min_binding_size { fail LayoutError.StageConflict { group: a.group, binding: a.binding, what: .BindingSize } }
+    if a.has_dynamic_offset != b.has_dynamic_offset {
+        fail LayoutError.StageConflict { group: a.group, binding: a.binding, what: .DynamicOffset }
+    }
+    if a.is_read != b.is_read || a.is_write != b.is_write {
+        fail LayoutError.StageConflict { group: a.group, binding: a.binding, what: .Access }
+    }
+    if a.array_count != b.array_count { fail LayoutError.StageConflict { group: a.group, binding: a.binding, what: .ArrayCount } }
+    if a.name != b.name { fail LayoutError.StageConflict { group: a.group, binding: a.binding, what: .Name } }
+}
+
+priv fn reject_duplicate_bindings(entries: [BindingEntry]) -> () fails { LayoutError } {
+    let keys: Vec<u64> = Vec.with_capacity<u64>(entries.len())
+    for e in entries { keys.push((e.group.to_u64() << 32u64) | e.binding.to_u64()) }
+    keys.sort()
+    for i in 1..keys.len() {
+        if keys[i] == keys[i - 1u64] {
+            let k = keys[i]
+            fail LayoutError.DuplicateBinding { group: (k >> 32u64).to_u32(), binding: (k & 0xffffffffu64).to_u32() }
+        }
+    }
+}
+
+priv fn merge_entries(vs: [BindingEntry], fs: [BindingEntry]) -> Vec<BindingEntry> fails { LayoutError } {
+    reject_duplicate_bindings(vs)?
+    reject_duplicate_bindings(fs)?
+    let merged: Vec<BindingEntry> = []
+    for v in vs {
+        let e = v.clone()
+        e.stages = e.stages.union(StageMask.vertex())
+        merged.push(e)
+    }
+    for f in fs {
+        let e = f.clone()
+        e.stages = e.stages.union(StageMask.fragment())
+        let found: Option<u64> = .None
+        for i in 0..merged.len() {
+            if merged[i].group == e.group && merged[i].binding == e.binding { found = .Some(i) }
+        }
+        match found {
+            .Some(idx) => {
+                entry_compatible(merged[idx], e)?
+                let existing = merged[idx].clone()
+                existing.stages = existing.stages.union(e.stages)
+                merged[idx] = existing
+            }
+            .None => merged.push(e)
+        }
+    }
+    merged
+}
+
+pub fn merge_stage_layouts(vs: [BindingEntry], fs: [BindingEntry], options: LayoutOptions) -> PipelineLayout fails { LayoutError } {
+    merge_stage_layouts_with_push(vs, fs, 0u32, options)?
+}
+
+pub fn merge_stage_layouts_with_push(
+    vs: [BindingEntry],
+    fs: [BindingEntry],
+    push_constant_size: u32,
+    options: LayoutOptions,
+) -> PipelineLayout fails { LayoutError } {
+    let merged = merge_entries(vs, fs)?
+    pipeline_layout_from_entries(merged, push_constant_size, options)?
+}
+
+/// Builds a validated compute-only pipeline layout. Entries may leave stages empty or compute-only;
+/// vertex/fragment stages and unknown stage bits are rejected. Pass `0u32` for no push constants.
+pub fn merge_compute_layout(
+    entries: [BindingEntry],
+    push_constant_bytes: u32,
+    options: LayoutOptions,
+) -> PipelineLayout fails { LayoutError } {
+    reject_duplicate_bindings(entries)?
+    let merged: Vec<BindingEntry> = Vec.with_capacity<BindingEntry>(entries.len())
+    for e0 in entries {
+        let e = e0.clone()
+        if (e.stages.bits | STAGE_ALL_BIT) != STAGE_ALL_BIT {
+            fail LayoutError.InvalidStageMask { group: e.group, binding: e.binding }
+        }
+        if (e.stages.bits & (STAGE_VERTEX_BIT | STAGE_FRAGMENT_BIT)) != 0u32 {
+            fail LayoutError.InvalidStageMask { group: e.group, binding: e.binding }
+        }
+        e.stages = StageMask.compute()
+        merged.push(e)
+    }
+    pipeline_layout_from_entries(merged, push_constant_bytes, options)?
+}
+
+// ---------------------------------------------------------------------------
+// Runtime bind-group compatibility
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, Copy)
+pub struct ActualBinding {
+    pub group: u32 = 0u32
+    pub binding: u32 = 0u32
+    pub kind: BindingKind = .UniformBuffer
+    pub buffer_size: u64 = 0u64
+    pub offset: u64 = 0u64
+    pub stride: u64 = 0u64
+    pub format: Option<gpu.TextureFormat> = .None
+}
+
+@derive(std.Eq, Copy)
+pub struct OffsetLimits {
+    pub uniform_offset_align: u64 = 256u64
+    pub storage_offset_align: u64 = 16u64
+}
+
+@derive(std.Eq, Copy)
+pub enum BindError {
+    MissingBinding { group: u32, binding: u32 }
+    ExtraBinding { group: u32, binding: u32 }
+    DuplicateActualBinding { group: u32, binding: u32 }
+    WrongBindingKind { group: u32, binding: u32, expected: BindingKind, actual: BindingKind }
+    BufferTooSmall { group: u32, binding: u32, size: u64, min: u64 }
+    RangeExceeded { group: u32, binding: u32, offset: u64, size: u64, min: u64 }
+    MisalignedOffset { group: u32, binding: u32, offset: u64, align: u64 }
+    StrideMismatch { group: u32, binding: u32, stride: u64, expected: u64 }
+    FormatMismatch { group: u32, binding: u32 }
+}
+
+pub fn check_bind_group_compatible(
+    expected: BindGroupLayout,
+    actual: [ActualBinding],
+    offsets: OffsetLimits,
+) -> () fails { BindError } {
+    let actual_keys: Vec<u64> = Vec.with_capacity<u64>(actual.len())
+    for a in actual { actual_keys.push((a.group.to_u64() << 32u64) | a.binding.to_u64()) }
+    actual_keys.sort()
+    for i in 1..actual_keys.len() {
+        if actual_keys[i] == actual_keys[i - 1u64] {
+            let k = actual_keys[i]
+            fail BindError.DuplicateActualBinding {
+                group: (k >> 32u64).to_u32()
+                binding: (k & 0xffffffffu64).to_u32()
+            }
+        }
+    }
+    for exp in expected.entries {
+        let found = for act in actual {
+            if act.group == exp.group && act.binding == exp.binding {
+                check_actual(exp, act, offsets)?
+                break true
+            }
+        } else { false }
+        if !found { fail BindError.MissingBinding { group: exp.group, binding: exp.binding } }
+    }
+    for act in actual {
+        let found = for exp in expected.entries {
+            if act.group == exp.group && act.binding == exp.binding { break true }
+        } else { false }
+        if !found { fail BindError.ExtraBinding { group: act.group, binding: act.binding } }
+    }
+}
+
+priv fn check_actual(exp: BindingEntry, act: ActualBinding, offsets: OffsetLimits) -> () fails { BindError } {
+    if exp.kind != act.kind {
+        fail BindError.WrongBindingKind {
+            group: exp.group
+            binding: exp.binding
+            expected: exp.kind
+            actual: act.kind
+        }
+    }
+    if exp.kind.is_buffer() {
+        if exp.min_binding_size > 0u64 && act.buffer_size < exp.min_binding_size {
+            fail BindError.BufferTooSmall {
+                group: exp.group
+                binding: exp.binding
+                size: act.buffer_size
+                min: exp.min_binding_size
+            }
+        }
+        if act.offset > act.buffer_size {
+            fail BindError.RangeExceeded {
+                group: exp.group
+                binding: exp.binding
+                offset: act.offset
+                size: act.buffer_size
+                min: exp.min_binding_size
+            }
+        }
+        if exp.min_binding_size > 0u64 && act.buffer_size - act.offset < exp.min_binding_size {
+            fail BindError.RangeExceeded {
+                group: exp.group
+                binding: exp.binding
+                offset: act.offset
+                size: act.buffer_size
+                min: exp.min_binding_size
+            }
+        }
+        let align = if exp.kind is .UniformBuffer {
+            offsets.uniform_offset_align
+        } else {
+            offsets.storage_offset_align
+        }
+        if align > 0u64 && (act.offset % align) != 0u64 {
+            fail BindError.MisalignedOffset {
+                group: exp.group
+                binding: exp.binding
+                offset: act.offset
+                align
+            }
+        }
+        if exp.array_count > 1u32 {
+            let need = exp.min_binding_size
+            let expected_stride = if exp.struct_stride > 0u64 { exp.struct_stride } else { need }
+            if act.stride == 0u64 || (need > 0u64 && act.stride < need) {
+                fail BindError.StrideMismatch {
+                    group: exp.group
+                    binding: exp.binding
+                    stride: act.stride
+                    expected: expected_stride
+                }
+            }
+            if exp.struct_stride > 0u64 && (act.stride % exp.struct_stride) != 0u64 {
+                fail BindError.StrideMismatch {
+                    group: exp.group
+                    binding: exp.binding
+                    stride: act.stride
+                    expected: exp.struct_stride
+                }
+            }
+            if align > 0u64 && (act.stride % align) != 0u64 {
+                fail BindError.MisalignedOffset {
+                    group: exp.group
+                    binding: exp.binding
+                    offset: act.stride
+                    align
+                }
+            }
+            let slots_minus_one = (exp.array_count - 1u32).to_u64()
+            if act.stride != 0u64 && slots_minus_one > std.u64.MAX / act.stride {
+                fail BindError.RangeExceeded {
+                    group: exp.group
+                    binding: exp.binding
+                    offset: act.offset
+                    size: act.buffer_size
+                    min: need
+                }
+            }
+            let span = slots_minus_one * act.stride
+            if act.offset > std.u64.MAX - span {
+                fail BindError.RangeExceeded {
+                    group: exp.group
+                    binding: exp.binding
+                    offset: act.offset
+                    size: act.buffer_size
+                    min: need
+                }
+            }
+            let last = act.offset + span
+            if need > 0u64 && last > std.u64.MAX - need {
+                fail BindError.RangeExceeded {
+                    group: exp.group
+                    binding: exp.binding
+                    offset: act.offset
+                    size: act.buffer_size
+                    min: need
+                }
+            }
+            if last + need > act.buffer_size {
+                fail BindError.RangeExceeded {
+                    group: exp.group
+                    binding: exp.binding
+                    offset: act.offset
+                    size: act.buffer_size
+                    min: need
+                }
+            }
+        } else if exp.struct_stride > 0u64 && act.stride != 0u64 && (act.stride % exp.struct_stride) != 0u64 {
+            fail BindError.StrideMismatch {
+                group: exp.group
+                binding: exp.binding
+                stride: act.stride
+                expected: exp.struct_stride
+            }
+        }
+    }
+    if exp.tex_format is .Some(f) {
+        match act.format {
+            .Some(af) => {
+                if af != f { fail BindError.FormatMismatch { group: exp.group, binding: exp.binding } }
+            }
+            .None => fail BindError.FormatMismatch { group: exp.group, binding: exp.binding }
+        }
+    }
+}

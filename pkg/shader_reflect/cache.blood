@@ -1,0 +1,562 @@
+/// Deterministic shader variant keys (specialization constants hashed by raw bits, raster target
+/// descriptions, backend tags) and a bounded LRU variant cache built on gpu.CacheKey,
+/// gpu.LruIndex and gpu.CacheHeader. Pure Blood, no capabilities or FFI.
+namespace shader_reflect
+
+/// On-disk magic for encoded shader-variant caches; distinct from the generic header magic.
+pub const VARIANT_CACHE_MAGIC: u64 = 0x5352_4348_5631_0001u64
+/// On-disk format version for encoded shader-variant caches.
+pub const VARIANT_CACHE_VERSION: u64 = 1u64
+
+priv const KEY_SCHEMA_VERSION: u32 = 1u32
+priv const MAX_COLOR_TARGETS: u64 = 8u64
+priv const RECORD_HEADER_BYTES: u64 = 20u64
+
+/// Backend family that consumes the variant. The numeric code is part of every key digest.
+@derive(Copy, Eq, Show)
+pub enum BackendTag { Metal, Vulkan, WebGpu, D3d12 }
+
+priv fn cache_backend_code(b: BackendTag) -> u8 {
+    match b {
+        .Metal => 0u8
+        .Vulkan => 1u8
+        .WebGpu => 2u8
+        .D3d12 => 3u8
+    }
+}
+
+/// A specialization-constant value. Float values are stored as raw IEEE-754 bits so signed zero
+/// and distinct NaN payloads produce distinct variant keys.
+@derive(Copy, Eq, Show)
+pub enum SpecValue {
+    Bool { value: bool }
+    U32 { value: u32 }
+    I32 { value: i32 }
+    F32Bits { bits: u32 }
+}
+
+/// Builds a float specialization value from its canonical bit pattern.
+pub fn SpecValue.f32(x: f32) -> SpecValue { SpecValue.F32Bits { bits: std.f32.to_bits(x) } }
+
+/// Alias for SpecValue.f32.
+pub fn SpecValue.from_f32(x: f32) -> SpecValue { SpecValue.f32(x) }
+
+/// Interprets raw float bits as a float; returns 0.0 for non-float values.
+pub fn SpecValue.as_f32(v: SpecValue) -> f32 {
+    match v {
+        .F32Bits { bits } => std.f32.from_bits(bits)
+        _ => 0.0f32
+    }
+}
+
+priv fn cache_spec_tag(v: SpecValue) -> u8 {
+    match v {
+        .Bool { .. } => 0u8
+        .U32 { .. } => 1u8
+        .I32 { .. } => 2u8
+        .F32Bits { .. } => 3u8
+    }
+}
+
+/// A specialization constant entry. Entries are canonicalized by ascending id; duplicate ids
+/// are rejected when building a variant key.
+@derive(Copy, Eq, Show)
+pub struct SpecConstant {
+    pub id: u32 = 0u32
+    pub value: SpecValue = SpecValue.Bool { value: false }
+}
+
+/// Raster pipeline target state hashed into a raster variant key, reusing gpu enums.
+@derive(Eq)
+pub struct RasterTargetSpec {
+    pub color_targets: Vec<gpu.TextureFormat> = []
+    pub depth_format: Option<gpu.TextureFormat> = .None
+    pub samples: u32 = 1u32
+    pub depth_write: bool = false
+    pub depth_compare: gpu.CompareOp = .Less
+    pub topology: gpu.PrimitiveTopology = .TriangleList
+    pub cull: gpu.CullMode = .Back
+    pub blend: bool = false
+}
+
+/// Compute-pipeline variant inputs.
+pub struct ComputeVariantKey {
+    pub module_digest: gpu.CacheKey = gpu.CacheKey { lo: 0u64, hi: 0u64 }
+    pub entry: str = "main"
+    pub spec_constants: Vec<SpecConstant> = []
+    pub layout_fingerprint: gpu.CacheKey = gpu.CacheKey { lo: 0u64, hi: 0u64 }
+    pub backend: BackendTag = .Vulkan
+}
+
+/// Raster-pipeline variant inputs.
+pub struct RasterVariantKey {
+    pub vertex_module_digest: gpu.CacheKey = gpu.CacheKey { lo: 0u64, hi: 0u64 }
+    pub vertex_entry: str = "vs_main"
+    pub fragment_module_digest: gpu.CacheKey = gpu.CacheKey { lo: 0u64, hi: 0u64 }
+    pub fragment_entry: str = "fs_main"
+    pub spec_constants: Vec<SpecConstant> = []
+    pub layout_fingerprint: gpu.CacheKey = gpu.CacheKey { lo: 0u64, hi: 0u64 }
+    pub target: RasterTargetSpec = RasterTargetSpec {}
+    pub backend: BackendTag = .Vulkan
+}
+
+/// Content-addressed 128-bit shader-variant key.
+@derive(Copy, Eq, Show)
+pub struct VariantKey {
+    pub key: gpu.CacheKey
+}
+
+/// Errors from variant-key construction.
+@derive(Copy, Eq, Show)
+pub enum KeyError {
+    DuplicateSpecId { id: u32 }
+    EmptyEntryName
+    InvalidSamples { samples: u32 }
+    TooManyColorTargets { count: u32 }
+    InvalidColorFormat { index: u32 }
+    InvalidDepthFormat
+}
+
+priv fn cache_topology_code(t: gpu.PrimitiveTopology) -> u8 {
+    match t {
+        .TriangleList => 0u8
+        .TriangleStrip => 1u8
+        .LineList => 2u8
+        .LineStrip => 3u8
+        .PointList => 4u8
+    }
+}
+
+priv fn cache_cull_code(c: gpu.CullMode) -> u8 {
+    match c {
+        .None => 0u8
+        .Front => 1u8
+        .Back => 2u8
+    }
+}
+
+priv fn cache_compare_code(o: gpu.CompareOp) -> u8 {
+    match o {
+        .Never => 0u8
+        .Less => 1u8
+        .Equal => 2u8
+        .LessEqual => 3u8
+        .Greater => 4u8
+        .NotEqual => 5u8
+        .GreaterEqual => 6u8
+        .Always => 7u8
+    }
+}
+
+priv fn cache_canonical_specs(specs: Vec<SpecConstant>) -> Vec<SpecConstant> fails { KeyError } {
+    let out: Vec<SpecConstant> = Vec.with_capacity<SpecConstant>(specs.len())
+    for i in 0..specs.len() { out.push(specs[i]) }
+    for i in 1..out.len() {
+        let j = i
+        while j > 0u64 && out[j - 1u64].id > out[j].id {
+            out.swap(j - 1u64, j)
+            j = j - 1u64
+        }
+    }
+    for i in 1..out.len() {
+        if out[i - 1u64].id == out[i].id {
+            fail KeyError.DuplicateSpecId { id: out[i].id }
+        }
+    }
+    out
+}
+
+priv fn cache_put_digest(mut b: std.bytes.Bytes, digest: gpu.CacheKey) {
+    b.push_u64_le(digest.lo)
+    b.push_u64_le(digest.hi)
+}
+
+priv fn cache_put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(std.text.len(s).to_u32())
+    b.push_str(s)
+}
+
+priv fn cache_put_specs(mut b: std.bytes.Bytes, specs: Vec<SpecConstant>) fails { KeyError } {
+    let sorted = cache_canonical_specs(specs)?
+    b.push_u32_le(sorted.len().to_u32())
+    for i in 0..sorted.len() {
+        let s = sorted[i]
+        b.push_u32_le(s.id)
+        b.push_byte(cache_spec_tag(s.value))
+        match s.value {
+            .Bool { value } => b.push_byte(if value { 1u8 } else { 0u8 })
+            .U32 { value } => b.push_u32_le(value)
+            .I32 { value } => b.push_u32_le(std.i32.to_u32(value))
+            .F32Bits { bits } => b.push_u32_le(bits)
+        }
+    }
+}
+
+priv fn cache_put_target(mut b: std.bytes.Bytes, t: RasterTargetSpec) fails { KeyError } {
+    if t.samples == 0u32 || t.samples > 16u32 || !gpu.is_pow2_u64(t.samples.to_u64()) {
+        fail KeyError.InvalidSamples { samples: t.samples }
+    }
+    if t.color_targets.len() > MAX_COLOR_TARGETS {
+        fail KeyError.TooManyColorTargets { count: t.color_targets.len().to_u32() }
+    }
+    b.push_u32_le(t.color_targets.len().to_u32())
+    for i in 0..t.color_targets.len() {
+        let f = t.color_targets[i]
+        if f.is_depth_stencil() {
+            fail KeyError.InvalidColorFormat { index: i.to_u32() }
+        }
+        b.push_u32_le(texture_format_code(f))
+    }
+    match t.depth_format {
+        .None => b.push_byte(0u8)
+        .Some(f) => {
+            if !f.is_depth() { fail KeyError.InvalidDepthFormat }
+            b.push_byte(1u8)
+            b.push_u32_le(texture_format_code(f))
+        }
+    }
+    b.push_u32_le(t.samples)
+    b.push_byte(if t.depth_write { 1u8 } else { 0u8 })
+    b.push_byte(cache_compare_code(t.depth_compare))
+    b.push_byte(cache_topology_code(t.topology))
+    b.push_byte(cache_cull_code(t.cull))
+    b.push_byte(if t.blend { 1u8 } else { 0u8 })
+}
+
+/// Builds the canonical content-addressed key for a compute variant.
+pub fn ComputeVariantKey.canonical(k: ComputeVariantKey) -> VariantKey fails { KeyError } {
+    if std.text.len(k.entry) == 0u64 { fail KeyError.EmptyEntryName }
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_u32_le(KEY_SCHEMA_VERSION)
+    b.push_byte(1u8)
+    b.push_byte(cache_backend_code(k.backend))
+    cache_put_digest(mut b, k.module_digest)
+    cache_put_str(mut b, k.entry)
+    cache_put_specs(mut b, k.spec_constants)?
+    cache_put_digest(mut b, k.layout_fingerprint)
+    VariantKey { key: gpu.CacheKey.hash_bytes(b.view_of()) }
+}
+
+/// Builds the canonical content-addressed key for a raster variant.
+pub fn RasterVariantKey.canonical(k: RasterVariantKey) -> VariantKey fails { KeyError } {
+    if std.text.len(k.vertex_entry) == 0u64 || std.text.len(k.fragment_entry) == 0u64 {
+        fail KeyError.EmptyEntryName
+    }
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_u32_le(KEY_SCHEMA_VERSION)
+    b.push_byte(2u8)
+    b.push_byte(cache_backend_code(k.backend))
+    cache_put_digest(mut b, k.vertex_module_digest)
+    cache_put_str(mut b, k.vertex_entry)
+    cache_put_digest(mut b, k.fragment_module_digest)
+    cache_put_str(mut b, k.fragment_entry)
+    cache_put_specs(mut b, k.spec_constants)?
+    cache_put_digest(mut b, k.layout_fingerprint)
+    cache_put_target(mut b, k.target)?
+    VariantKey { key: gpu.CacheKey.hash_bytes(b.view_of()) }
+}
+
+/// Convenience wrapper around ComputeVariantKey.canonical.
+pub fn compute_variant_key(k: ComputeVariantKey) -> VariantKey fails { KeyError } { k.canonical()? }
+
+/// Convenience wrapper around RasterVariantKey.canonical.
+pub fn raster_variant_key(k: RasterVariantKey) -> VariantKey fails { KeyError } { k.canonical()? }
+
+// ---------------------------------------------------------------------------
+// Bounded deterministic LRU variant cache
+// ---------------------------------------------------------------------------
+
+/// Cumulative counters for a VariantCache.
+@derive(Copy, Eq, Show)
+pub struct CacheStats {
+    pub hits: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub inserts: u64 = 0u64
+    pub evictions: u64 = 0u64
+}
+
+/// Errors from decoding a serialized variant cache.
+@derive(Copy, Eq, Show)
+pub enum CacheError {
+    BadMagic
+    UnsupportedVersion { version: u64 }
+    MetadataMismatch
+    LengthMismatch { declared: u64, actual: u64 }
+    ChecksumMismatch
+    Truncated
+    DuplicateKey
+    TrailingBytes
+    EntryTooLarge { size: u64, max: u64 }
+    CapacityExceeded { count: u32, cap: u32 }
+    ByteBudgetExceeded { needed: u64, budget: u64 }
+    InvalidRecord
+}
+
+/// Deterministic bounded LRU cache mapping gpu.CacheKey to compiled variant payload bytes.
+pub struct VariantCache {
+    priv index: gpu.LruIndex
+    priv payloads: Vec<Option<Vec<u8>>>
+    priv keys: Vec<gpu.CacheKey>
+    priv stats: CacheStats
+}
+
+priv fn cache_zero_key() -> gpu.CacheKey { gpu.CacheKey.from_u64(0u64) }
+
+/// Creates an empty cache with fixed entry capacity and optional byte budget (0 disables the
+/// byte budget).
+pub fn VariantCache.new(entry_cap: u32, byte_budget: u64) -> VariantCache {
+    let cap = entry_cap.to_u64()
+    let payloads: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(cap)
+    for _ in 0..cap { payloads.push(Option<Vec<u8>>.None) }
+    let keys: Vec<gpu.CacheKey> = Vec.with_capacity<gpu.CacheKey>(cap)
+    for _ in 0..cap { keys.push(cache_zero_key()) }
+    VariantCache {
+        index: gpu.LruIndex.new(entry_cap, byte_budget)
+        payloads: move payloads
+        keys: move keys
+        stats: CacheStats {}
+    }
+}
+
+/// Looks up key, touches its recency on a hit, and returns a fresh copy of the payload.
+pub fn VariantCache.get(mut c: VariantCache, key: gpu.CacheKey) -> Option<Vec<u8>> {
+    match c.index.touch(key) {
+        .None => {
+            c.stats.misses = std.u64.saturating_add(c.stats.misses, 1u64)
+            .None
+        }
+        .Some(slot) => {
+            let idx = slot.to_u64()
+            let out: Vec<u8> = []
+            if c.payloads[idx] is .Some(p) {
+                out.push_bytes(p.view_of())
+            }
+            c.stats.hits = std.u64.saturating_add(c.stats.hits, 1u64)
+            .Some(move out)
+        }
+    }
+}
+
+/// Reports whether key is present without modifying recency or stats.
+pub fn VariantCache.contains(c: VariantCache, key: gpu.CacheKey) -> bool {
+    c.index.peek(key).is_some()
+}
+
+/// Replaces an existing entry or evicts least-recently-used entries until payload fits.
+pub fn VariantCache.insert(mut c: VariantCache, key: gpu.CacheKey, payload: [u8]) -> bool {
+    if c.index.capacity() == 0u32 { return false }
+    let needed = payload.len()
+    let budget = c.index.byte_budget()
+    if budget > 0u64 && needed > budget { return false }
+    if c.index.peek(key) is .Some(old_slot) {
+        let old_idx = old_slot.to_u64()
+        let _ = c.index.remove(old_slot)
+        c.payloads[old_idx] = Option<Vec<u8>>.None
+        c.keys[old_idx] = cache_zero_key()
+    }
+    loop {
+        match c.index.next_evict(needed) {
+            .None => break
+            .Some(slot) => {
+                let idx = slot.to_u64()
+                let _ = c.index.remove(slot)
+                c.payloads[idx] = Option<Vec<u8>>.None
+                c.keys[idx] = cache_zero_key()
+                c.stats.evictions = std.u64.saturating_add(c.stats.evictions, 1u64)
+            }
+        }
+    }
+    match c.index.insert(key, needed) {
+        .None => false
+        .Some(slot) => {
+            let idx = slot.to_u64()
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(payload)
+            c.payloads[idx] = .Some(move bytes)
+            c.keys[idx] = key
+            c.stats.inserts = std.u64.saturating_add(c.stats.inserts, 1u64)
+            true
+        }
+    }
+}
+
+/// Removes key and its payload, returning whether an entry was removed.
+pub fn VariantCache.remove(mut c: VariantCache, key: gpu.CacheKey) -> bool {
+    match c.index.peek(key) {
+        .None => false
+        .Some(slot) => {
+            let idx = slot.to_u64()
+            let _ = c.index.remove(slot)
+            c.payloads[idx] = Option<Vec<u8>>.None
+            c.keys[idx] = cache_zero_key()
+            true
+        }
+    }
+}
+
+/// Drops every entry while keeping configured capacity and cumulative stats.
+pub fn VariantCache.clear(mut c: VariantCache) {
+    c.index.clear()
+    for idx in 0..c.payloads.len() {
+        c.payloads[idx] = Option<Vec<u8>>.None
+        c.keys[idx] = cache_zero_key()
+    }
+}
+
+/// Number of live entries.
+pub fn VariantCache.len(c: VariantCache) -> u32 { c.index.len() }
+
+/// Total payload bytes currently stored.
+pub fn VariantCache.used_bytes(c: VariantCache) -> u64 { c.index.used_bytes() }
+
+/// Snapshot of cumulative cache counters.
+pub fn VariantCache.stats(c: VariantCache) -> CacheStats { c.stats }
+
+// ---------------------------------------------------------------------------
+// Deterministic cache serialization
+// ---------------------------------------------------------------------------
+
+priv fn cache_key_less(a: gpu.CacheKey, b: gpu.CacheKey) -> bool {
+    if a.hi != b.hi { return a.hi < b.hi }
+    a.lo < b.lo
+}
+
+priv fn cache_sorted_slots(c: VariantCache) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity<u32>(c.keys.len())
+    for i in 0..c.keys.len() {
+        if c.payloads[i] is .Some(_) { order.push(i.to_u32()) }
+    }
+    let n = order.len()
+    for i in 0..n {
+        let best = i
+        for j in (i + 1u64)..n {
+            let kj = c.keys[order[j].to_u64()]
+            let kb = c.keys[order[best].to_u64()]
+            if cache_key_less(kj, kb) { best = j }
+        }
+        if best != i { order.swap(i, best) }
+    }
+    order
+}
+
+/// Encodes a cache deterministically with entries sorted by (key.hi, key.lo), prefixed by a
+/// 48-byte gpu.CacheHeader bound to the magic, version, device hash and source hash.
+pub fn encode_cache(c: VariantCache, device_hash: u64, source_hash: u64) -> Vec<u8> {
+    let order = cache_sorted_slots(c)
+    let count = order.len()
+    let body = std.bytes.Bytes.with_capacity(64u64 + count * 32u64)
+    body.push_u32_le(count.to_u32())
+    body.push_u64_le(c.stats.hits)
+    body.push_u64_le(c.stats.misses)
+    body.push_u64_le(c.stats.inserts)
+    body.push_u64_le(c.stats.evictions)
+    for i in 0..count {
+        let idx = order[i].to_u64()
+        let key = c.keys[idx]
+        body.push_u64_le(key.lo)
+        body.push_u64_le(key.hi)
+        if c.payloads[idx] is .Some(p) {
+            body.push_u32_le(p.len().to_u32())
+            body.push_bytes(p.view_of())
+        }
+    }
+    let header = gpu.CacheHeader.for_payload(
+        VARIANT_CACHE_MAGIC,
+        VARIANT_CACHE_VERSION,
+        device_hash,
+        source_hash,
+        body.view_of(),
+    )
+    let out: Vec<u8> = Vec.with_capacity(gpu.CACHE_HEADER_BYTES + body.len())
+    let header_bytes: [u8; 48] = [0u8; 48]
+    let encoded = gpu.CacheHeader.encode_le(header, mut header_bytes)
+    if !encoded { return out }
+    out.push_bytes(header_bytes)
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// Decodes and validates a cache blob produced by encode_cache. Rejects mismatched header
+/// metadata, truncated or corrupt bodies, duplicate keys and trailing bytes.
+pub fn decode_cache(
+    bytes: [u8],
+    device_hash: u64,
+    source_hash: u64,
+    entry_cap: u32,
+    byte_budget: u64,
+) -> VariantCache fails { CacheError } {
+    if bytes.len() < gpu.CACHE_HEADER_BYTES { fail CacheError.Truncated }
+    let header = match gpu.CacheHeader.decode_le(bytes) {
+        .Some(h) => h
+        .None => fail CacheError.Truncated
+    }
+    if header.magic != VARIANT_CACHE_MAGIC { fail CacheError.BadMagic }
+    if header.version != VARIANT_CACHE_VERSION {
+        fail CacheError.UnsupportedVersion { version: header.version }
+    }
+    if header.device_hash != device_hash || header.source_hash != source_hash {
+        fail CacheError.MetadataMismatch
+    }
+    let body = bytes[gpu.CACHE_HEADER_BYTES..bytes.len()]
+    let actual_body = body.len()
+    if header.payload_bytes > actual_body {
+        fail CacheError.Truncated
+    }
+    if header.payload_bytes != actual_body {
+        fail CacheError.LengthMismatch { declared: header.payload_bytes, actual: actual_body }
+    }
+    if !header.matches(
+        VARIANT_CACHE_MAGIC,
+        VARIANT_CACHE_VERSION,
+        device_hash,
+        source_hash,
+        body,
+    ) {
+        fail CacheError.ChecksumMismatch
+    }
+    if body.len() < 4u64 + 32u64 { fail CacheError.Truncated }
+    let count = std.bytes.load_u32_le(body, 0u64)
+    if count > entry_cap {
+        fail CacheError.CapacityExceeded { count, cap: entry_cap }
+    }
+    let hits = std.bytes.load_u64_le(body, 4u64)
+    let misses = std.bytes.load_u64_le(body, 12u64)
+    let inserts = std.bytes.load_u64_le(body, 20u64)
+    let evictions = std.bytes.load_u64_le(body, 28u64)
+    let out = VariantCache.new(entry_cap, byte_budget)
+    let at = 36u64
+    let total = 0u64
+    for _ in 0..count.to_u64() {
+        if at + RECORD_HEADER_BYTES > body.len() { fail CacheError.Truncated }
+        let lo = std.bytes.load_u64_le(body, at)
+        let hi = std.bytes.load_u64_le(body, at + 8u64)
+        let plen = std.bytes.load_u32_le(body, at + 16u64).to_u64()
+        at = at + RECORD_HEADER_BYTES
+        if plen > body.len() - at { fail CacheError.Truncated }
+        if byte_budget > 0u64 {
+            if plen > byte_budget {
+                fail CacheError.EntryTooLarge { size: plen, max: byte_budget }
+            }
+            if total > byte_budget - plen {
+                fail CacheError.ByteBudgetExceeded { needed: total + plen, budget: byte_budget }
+            }
+        }
+        let key = gpu.CacheKey { lo, hi }
+        if out.index.peek(key).is_some() { fail CacheError.DuplicateKey }
+        match out.index.insert(key, plen) {
+            .None => fail CacheError.InvalidRecord
+            .Some(slot) => {
+                let idx = slot.to_u64()
+                out.keys[idx] = key
+                let payload: Vec<u8> = Vec.with_capacity<u8>(plen)
+                payload.push_bytes(body[at..at + plen])
+                out.payloads[idx] = .Some(move payload)
+            }
+        }
+        at = at + plen
+        total = total + plen
+    }
+    if at != body.len() { fail CacheError.TrailingBytes }
+    out.stats = CacheStats { hits, misses, inserts, evictions }
+    out
+}

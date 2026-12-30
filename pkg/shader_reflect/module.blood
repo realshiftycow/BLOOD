@@ -1,0 +1,1264 @@
+/// Precompiled shader module container and structural validators for SPIR-V, MSL source,
+/// Apple metallib containers and DXIL bytecode. The SPIR-V path parses the binary header and
+/// every instruction word count, extracting entry points, workgroup sizes, descriptor bindings
+/// and descriptor kinds directly from decorations and variable types.
+namespace shader_reflect
+
+priv const SPIRV_MAGIC: u32 = 0x0723_0203u32
+priv const SPIRV_MAGIC_REVERSED: u32 = 0x0302_2307u32
+priv const SPIRV_HEADER_WORDS: u64 = 5u64
+priv const SPIRV_OP_NAME: u32 = 5u32
+priv const SPIRV_OP_ENTRY_POINT: u32 = 15u32
+priv const SPIRV_OP_EXECUTION_MODE: u32 = 16u32
+priv const SPIRV_OP_TYPE_IMAGE: u32 = 25u32
+priv const SPIRV_OP_TYPE_SAMPLER: u32 = 26u32
+priv const SPIRV_OP_TYPE_SAMPLED_IMAGE: u32 = 27u32
+priv const SPIRV_OP_TYPE_ARRAY: u32 = 28u32
+priv const SPIRV_OP_TYPE_RUNTIME_ARRAY: u32 = 29u32
+priv const SPIRV_OP_TYPE_STRUCT: u32 = 30u32
+priv const SPIRV_OP_TYPE_POINTER: u32 = 32u32
+priv const SPIRV_OP_CONSTANT: u32 = 43u32
+priv const SPIRV_OP_SPEC_CONSTANT: u32 = 50u32
+priv const SPIRV_OP_VARIABLE: u32 = 59u32
+priv const SPIRV_OP_DECORATE: u32 = 71u32
+priv const SPIRV_OP_MEMBER_DECORATE: u32 = 72u32
+priv const SPIRV_OP_EXECUTION_MODE_ID: u32 = 331u32
+priv const SPIRV_EXEC_MODEL_VERTEX: u32 = 0u32
+priv const SPIRV_EXEC_MODEL_FRAGMENT: u32 = 4u32
+priv const SPIRV_EXEC_MODEL_GLCOMPUTE: u32 = 5u32
+priv const SPIRV_EXEC_MODE_LOCAL_SIZE: u32 = 17u32
+priv const SPIRV_EXEC_MODE_LOCAL_SIZE_ID: u32 = 38u32
+priv const SPIRV_DECORATION_BUFFER_BLOCK: u32 = 3u32
+priv const SPIRV_DECORATION_BINDING: u32 = 33u32
+priv const SPIRV_DECORATION_DESCRIPTOR_SET: u32 = 34u32
+priv const SPIRV_DECORATION_NON_READABLE: u32 = 25u32
+priv const SPIRV_DECORATION_NON_WRITABLE: u32 = 24u32
+priv const SPIRV_DECORATION_NO_CONTRACTION: u32 = 42u32
+priv const SPIRV_SC_UNIFORM_CONSTANT: u32 = 0u32
+priv const SPIRV_SC_UNIFORM: u32 = 2u32
+priv const SPIRV_SC_PUSH_CONSTANT: u32 = 9u32
+priv const SPIRV_SC_STORAGE_BUFFER: u32 = 12u32
+priv const SPIRV_IMAGE_SAMPLED_STORAGE: u32 = 2u32
+
+priv const MAX_MSL_BYTES: u64 = 4194304u64
+priv const MAX_SPIRV_BYTES: u64 = 16777216u64
+priv const MAX_ENTRY_NAME_BYTES: u64 = 256u64
+priv const MIN_METALLIB_BYTES: u64 = 88u64
+priv const MAX_METALLIB_BYTES: u64 = 67108864u64
+priv const METALLIB_MAGIC: u32 = 0x424c_544du32
+priv const DXBC_MAGIC: u32 = 0x4342_5844u32
+priv const DXBC_MIN_BYTES: u64 = 32u64
+priv const DXBC_CHUNK_HEADER_BYTES: u64 = 8u64
+priv const DXIL_BITCODE_MAGIC: u32 = 0xDEC0_4342u32
+priv const MAX_DXIL_BYTES: u64 = 67108864u64
+
+priv const MSL_TOK_IDENT: u8 = 0u8
+priv const MSL_TOK_LPAREN: u8 = 1u8
+priv const MSL_TOK_RPAREN: u8 = 2u8
+priv const MSL_TOK_LBRACKET: u8 = 3u8
+priv const MSL_TOK_RBRACKET: u8 = 4u8
+priv const MSL_TOK_LBRACE: u8 = 5u8
+priv const MSL_TOK_RBRACE: u8 = 6u8
+priv const MSL_TOK_SEMI: u8 = 7u8
+priv const MSL_TOK_OTHER: u8 = 8u8
+
+@derive(std.Eq, Copy, Show)
+pub enum SpirvDescriptorKind {
+    UniformBuffer
+    StorageBuffer
+    StorageBufferReadOnly
+    SampledImage
+    StorageImage
+    Sampler
+    CombinedImageSampler
+    Unknown
+}
+
+@derive(std.Eq, Copy, Show)
+pub struct SpirvBinding {
+    pub var_id: u32
+    pub set: u32
+    pub binding: u32
+    pub kind: SpirvDescriptorKind
+    pub manifest_kind: Option<BindingKind> = .None
+    pub storage_format: Option<gpu.TextureFormat> = .None
+    pub storage_access: Option<gpu.StorageAccess> = .None
+    pub non_writable: bool
+}
+
+@derive(std.Eq)
+pub struct SpirvEntryPoint {
+    pub execution_model: u32
+    pub stage: Option<StageMask>
+    pub id: u32
+    pub name: str
+    pub local_size: [u32; 3] = [1u32, 1u32, 1u32]
+    pub has_local_size: bool = false
+}
+
+@derive(std.Eq)
+pub struct SpirvInfo {
+    pub version: u32
+    pub version_major: u32
+    pub version_minor: u32
+    pub bound: u32
+    pub entry_points: Vec<SpirvEntryPoint>
+    pub names: Map<u32, str> = Map.new()
+    pub bindings: Vec<SpirvBinding>
+    pub has_push_constants: bool
+    pub push_constant_var_id: u32
+    pub has_no_contraction: bool
+    pub instruction_count: u64
+}
+
+@derive(std.Eq)
+pub struct MslEntry {
+    pub name: str
+    pub stage: StageMask
+}
+
+@derive(std.Eq, Show)
+pub enum ModuleError {
+    EmptyModule
+    TooShort { len: u64, need: u64 }
+    TooLarge { len: u64, max: u64 }
+    BadLength { len: u64 }
+    BadMagic
+    WrongEndianness
+    UnsupportedVersion { version: u32 }
+    ZeroBound
+    NonZeroReserved
+    ZeroWordCount { at: u64 }
+    TruncatedInstruction { at: u64, word_count: u32 }
+    BoundExceeded { id: u32, bound: u32 }
+    MalformedEntryPoint
+    MalformedExecutionMode
+    MalformedDecoration
+    MalformedType
+    MalformedVariable
+    MalformedContainer
+    SizeMismatch { declared: u64, actual: u64 }
+    DuplicateEntryPoint { name: str }
+    DuplicateLocalSize { entry_id: u32 }
+    EntryPointMissing { name: str }
+    InvalidStageMask { bits: u32 }
+    StageMismatch { expected: u32, actual: u32 }
+    MissingLocalSize { entry_id: u32 }
+    WorkgroupMismatch { expected_x: u32, expected_y: u32, expected_z: u32, actual_x: u32, actual_y: u32, actual_z: u32 }
+    InvalidWorkgroup { x: u32, y: u32, z: u32 }
+    EmbeddedNul { offset: u64 }
+    InvalidUtf8
+    EmptyEntryName
+    InvalidEntryName
+}
+
+@derive(std.Eq, Copy)
+priv struct SpirvConstant {
+    priv id: u32
+    priv value: u32
+}
+
+@derive(std.Eq, Copy)
+priv struct SpirvLocalSize {
+    priv entry_id: u32
+    priv x: u32
+    priv y: u32
+    priv z: u32
+}
+
+@derive(std.Eq, Copy)
+priv struct PendingLocalSizeId {
+    priv entry_id: u32
+    priv x_id: u32
+    priv y_id: u32
+    priv z_id: u32
+}
+
+@derive(std.Eq, Copy)
+priv struct SpirvDecoration {
+    priv id: u32
+    priv value: u32
+}
+
+@derive(std.Eq, Copy)
+priv struct SpirvVariable {
+    priv id: u32
+    priv type_id: u32
+    priv storage_class: u32
+}
+
+@derive(std.Eq, Copy)
+priv struct SpirvPointerType {
+    priv id: u32
+    priv storage_class: u32
+    priv pointee_type_id: u32
+}
+
+@derive(std.Eq, Copy)
+priv struct SpirvImageType {
+    priv format: u32
+    priv dim: u32
+    priv depth: u32
+    priv arrayed: u32
+    priv multisampled: u32
+    priv id: u32
+    priv sampled: u32
+}
+
+@derive(std.Eq, Copy)
+priv struct SpirvArrayType {
+    priv id: u32
+    priv elem_type_id: u32
+}
+
+@derive(std.Eq)
+priv struct SpirvEntryName {
+    priv text: str
+    priv next_word: u64
+}
+
+@derive(std.Eq, Copy)
+priv struct MslToken {
+    priv kind: u8
+    priv start: u64
+    priv end: u64
+}
+
+pub struct ShaderModule {
+    pub format: gpu.ShaderFormat
+    pub entry: str
+    pub stage: StageMask
+    pub workgroup: [u32; 3] = [1u32, 1u32, 1u32]
+    pub bytes: Vec<u8>
+}
+
+priv fn word_at(bytes: [u8], wi: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, wi * 4u64)
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn contains_id(ids: [u32], id: u32) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == id { return true }
+    }
+    false
+}
+
+priv fn constant_value(constants: [SpirvConstant], id: u32) -> Option<u32> {
+    for i in 0..constants.len() {
+        if constants[i].id == id { return .Some(constants[i].value) }
+    }
+    .None
+}
+
+priv fn decoration_value(decorations: [SpirvDecoration], id: u32) -> Option<u32> {
+    for i in 0..decorations.len() {
+        if decorations[i].id == id { return .Some(decorations[i].value) }
+    }
+    .None
+}
+
+priv fn pointer_type_for(pointers: [SpirvPointerType], id: u32) -> Option<SpirvPointerType> {
+    for i in 0..pointers.len() {
+        if pointers[i].id == id { return .Some(pointers[i]) }
+    }
+    .None
+}
+
+priv fn array_elem_for(arrays: [SpirvArrayType], id: u32) -> Option<u32> {
+    for i in 0..arrays.len() {
+        if arrays[i].id == id { return .Some(arrays[i].elem_type_id) }
+    }
+    .None
+}
+
+priv fn image_sampled_for(images: [SpirvImageType], id: u32) -> Option<u32> {
+    for i in 0..images.len() {
+        if images[i].id == id { return .Some(images[i].sampled) }
+    }
+    .None
+}
+
+priv fn unwrap_array_type(arrays: [SpirvArrayType], start: u32) -> u32 {
+    let cur = start
+    let steps = 0u32
+    while steps < 32u32 {
+        match array_elem_for(arrays, cur) {
+            .Some(elem) => {
+                cur = elem
+                steps += 1u32
+            }
+            .None => return cur
+        }
+    }
+    cur
+}
+
+priv fn read_literal_at(bytes: [u8], instruction_word: u64, wc: u64, first_operand_word: u64) -> Option<SpirvEntryName> fails { ModuleError } {
+    if first_operand_word >= wc { return .None }
+    let base = (instruction_word + first_operand_word) * 4u64
+    let end = (instruction_word + wc) * 4u64
+    let nul_at = -1i64
+    let i = base
+    while i < end && nul_at < 0i64 {
+        if bytes[i] == 0u8 { nul_at = i.to_i64() }
+        i += 1u64
+    }
+    if nul_at < 0i64 { return .None }
+    let nul = nul_at.to_u64()
+    for pad in nul + 1u64..(nul / 4u64 + 1u64) * 4u64 {
+        if bytes[pad] != 0u8 { fail ModuleError.MalformedEntryPoint }
+    }
+    let name_bytes = bytes[base..nul]
+    if !std.bytes.is_valid_utf8(name_bytes) { fail ModuleError.InvalidUtf8 }
+    let text: str = std.text.from_utf8_slice(name_bytes) ?? ""
+    let nul_word_rel = (nul / 4u64) - instruction_word
+    .Some(SpirvEntryName { text, next_word: nul_word_rel + 1u64 })
+}
+
+priv fn exec_model_stage(model: u32) -> Option<StageMask> {
+    if model == SPIRV_EXEC_MODEL_VERTEX { return .Some(StageMask.vertex()) }
+    if model == SPIRV_EXEC_MODEL_FRAGMENT { return .Some(StageMask.fragment()) }
+    if model == SPIRV_EXEC_MODEL_GLCOMPUTE { return .Some(StageMask.compute()) }
+    .None
+}
+
+priv fn stage_exec_model(stage: StageMask) -> u32 fails { ModuleError } {
+    if !stage.is_single() { fail ModuleError.InvalidStageMask { bits: stage.bits } }
+    if stage.contains(StageMask.vertex()) { return SPIRV_EXEC_MODEL_VERTEX }
+    if stage.contains(StageMask.fragment()) { return SPIRV_EXEC_MODEL_FRAGMENT }
+    if stage.contains(StageMask.compute()) { return SPIRV_EXEC_MODEL_GLCOMPUTE }
+    fail ModuleError.InvalidStageMask { bits: stage.bits }
+}
+
+priv fn validate_wg_numbers(x: u32, y: u32, z: u32) -> () fails { ModuleError } {
+    if x == 0u32 || y == 0u32 || z == 0u32 {
+        fail ModuleError.InvalidWorkgroup { x, y, z }
+    }
+    if x > 1024u32 || y > 1024u32 || z > 1024u32 {
+        fail ModuleError.InvalidWorkgroup { x, y, z }
+    }
+    if x.to_u64() * y.to_u64() * z.to_u64() > 1024u64 {
+        fail ModuleError.InvalidWorkgroup { x, y, z }
+    }
+}
+
+priv fn check_id(id: u32, bound: u32) -> () fails { ModuleError } {
+    if id == 0u32 || id >= bound {
+        fail ModuleError.BoundExceeded { id, bound }
+    }
+}
+
+priv fn classify_constant_kind(
+    arrays: [SpirvArrayType],
+    images: [SpirvImageType],
+    samplers: [u32],
+    sampled_images: [u32],
+    pointee: u32,
+) -> SpirvDescriptorKind {
+    let t = unwrap_array_type(arrays, pointee)
+    if contains_id(samplers, t) { return .Sampler }
+    if contains_id(sampled_images, t) { return .CombinedImageSampler }
+    match image_sampled_for(images, t) {
+        .Some(sampled) => {
+            if sampled == SPIRV_IMAGE_SAMPLED_STORAGE { return .StorageImage }
+            return .SampledImage
+        }
+        .None => {}
+    }
+    .Unknown
+}
+
+pub fn parse_spirv(bytes: [u8]) -> SpirvInfo fails { ModuleError } {
+    let len = bytes.len()
+    if len == 0u64 { fail ModuleError.EmptyModule }
+    if len > MAX_SPIRV_BYTES { fail ModuleError.TooLarge { len, max: MAX_SPIRV_BYTES } }
+    if len < SPIRV_HEADER_WORDS * 4u64 { fail ModuleError.TooShort { len, need: SPIRV_HEADER_WORDS * 4u64 } }
+    if len % 4u64 != 0u64 { fail ModuleError.BadLength { len } }
+    let magic = word_at(bytes, 0u64)
+    if magic == SPIRV_MAGIC_REVERSED { fail ModuleError.WrongEndianness }
+    if magic != SPIRV_MAGIC { fail ModuleError.BadMagic }
+    let version = word_at(bytes, 1u64)
+    let major = (version >> 16u32) & 0xffu32
+    let minor = (version >> 8u32) & 0xffu32
+    if major != 1u32 || minor > 6u32 || (version & 0xffu32) != 0u32 || (version >> 24u32) != 0u32 {
+        fail ModuleError.UnsupportedVersion { version }
+    }
+    let bound = word_at(bytes, 3u64)
+    if bound == 0u32 { fail ModuleError.ZeroBound }
+    let reserved = word_at(bytes, 4u64)
+    if reserved != 0u32 { fail ModuleError.NonZeroReserved }
+    let words = len / 4u64
+    let names: Map<u32, str> = Map.new()
+    let entries: Vec<SpirvEntryPoint> = []
+    let local_sizes: Vec<SpirvLocalSize> = []
+    let pending_local_size_ids: Vec<PendingLocalSizeId> = []
+    let constants: Vec<SpirvConstant> = []
+    let descriptor_sets: Vec<SpirvDecoration> = []
+    let bindings: Vec<SpirvDecoration> = []
+    let variables: Vec<SpirvVariable> = []
+    let pointers: Vec<SpirvPointerType> = []
+    let images: Vec<SpirvImageType> = []
+    let samplers: Vec<u32> = []
+    let sampled_images: Vec<u32> = []
+    let array_types: Vec<SpirvArrayType> = []
+    let buffer_blocks: Vec<u32> = []
+    let non_readable_ids: Vec<u32> = []
+    let non_writable_ids: Vec<u32> = []
+    let readonly_members: std.BTreeSet<(u32, u32)> = std.BTreeSet.new()
+    let has_no_contraction = false
+    let has_push_constants = false
+    let push_constant_var_id = 0u32
+    let instruction_count = 0u64
+    let at = SPIRV_HEADER_WORDS
+    while at < words {
+        let head = word_at(bytes, at)
+        let wc = (head >> 16u32).to_u64()
+        let op = head & 0xffffu32
+        if wc == 0u64 { fail ModuleError.ZeroWordCount { at } }
+        if at + wc > words { fail ModuleError.TruncatedInstruction { at, word_count: wc.to_u32() } }
+        instruction_count += 1u64
+        if op == SPIRV_OP_NAME && wc >= 3u64 {
+            let id = word_at(bytes, at + 1u64)
+            check_id(id, bound)?
+            if read_literal_at(bytes, at, wc, 2u64)? is .Some(lit) {
+                if !lit.text.is_empty() { names.insert(id, lit.text.clone()) }
+            }
+        } else if op == SPIRV_OP_ENTRY_POINT {
+            if wc < 4u64 { fail ModuleError.MalformedEntryPoint }
+            let model = word_at(bytes, at + 1u64)
+            let id = word_at(bytes, at + 2u64)
+            check_id(id, bound)?
+            let lit_opt = read_literal_at(bytes, at, wc, 3u64)?
+            match lit_opt {
+                .None => fail ModuleError.MalformedEntryPoint
+                .Some(lit) => {
+                    if std.text.len(lit.text) == 0u64 { fail ModuleError.EmptyEntryName }
+                    let iw = lit.next_word
+                    while iw < wc {
+                        let iface = word_at(bytes, at + iw)
+                        check_id(iface, bound)?
+                        iw += 1u64
+                    }
+                    entries.push(SpirvEntryPoint {
+                        execution_model: model,
+                        stage: exec_model_stage(model),
+                        id,
+                        name: lit.text,
+                        local_size: [1u32, 1u32, 1u32],
+                        has_local_size: false,
+                    })
+                }
+            }
+        } else if op == SPIRV_OP_EXECUTION_MODE {
+            if wc < 3u64 { fail ModuleError.MalformedExecutionMode }
+            let entry_id = word_at(bytes, at + 1u64)
+            let mode = word_at(bytes, at + 2u64)
+            check_id(entry_id, bound)?
+            if mode == SPIRV_EXEC_MODE_LOCAL_SIZE {
+                if wc != 6u64 { fail ModuleError.MalformedExecutionMode }
+                local_sizes.push(SpirvLocalSize {
+                    entry_id,
+                    x: word_at(bytes, at + 3u64),
+                    y: word_at(bytes, at + 4u64),
+                    z: word_at(bytes, at + 5u64),
+                })
+            }
+        } else if op == SPIRV_OP_EXECUTION_MODE_ID {
+            if wc < 3u64 { fail ModuleError.MalformedExecutionMode }
+            let entry_id = word_at(bytes, at + 1u64)
+            let mode = word_at(bytes, at + 2u64)
+            check_id(entry_id, bound)?
+            if mode == SPIRV_EXEC_MODE_LOCAL_SIZE_ID {
+                if wc != 6u64 { fail ModuleError.MalformedExecutionMode }
+                let x_id = word_at(bytes, at + 3u64)
+                let y_id = word_at(bytes, at + 4u64)
+                let z_id = word_at(bytes, at + 5u64)
+                check_id(x_id, bound)?
+                check_id(y_id, bound)?
+                check_id(z_id, bound)?
+                pending_local_size_ids.push(PendingLocalSizeId { entry_id, x_id, y_id, z_id })
+            }
+        } else if op == SPIRV_OP_CONSTANT || op == SPIRV_OP_SPEC_CONSTANT {
+            if wc < 4u64 { fail ModuleError.MalformedDecoration }
+            let type_id = word_at(bytes, at + 1u64)
+            let result_id = word_at(bytes, at + 2u64)
+            check_id(type_id, bound)?
+            check_id(result_id, bound)?
+            constants.push(SpirvConstant { id: result_id, value: word_at(bytes, at + 3u64) })
+        } else if op == SPIRV_OP_DECORATE {
+            if wc < 3u64 { fail ModuleError.MalformedDecoration }
+            let id = word_at(bytes, at + 1u64)
+            let deco = word_at(bytes, at + 2u64)
+            check_id(id, bound)?
+            if deco == SPIRV_DECORATION_DESCRIPTOR_SET {
+                if wc != 4u64 { fail ModuleError.MalformedDecoration }
+                descriptor_sets.push(SpirvDecoration { id, value: word_at(bytes, at + 3u64) })
+            } else if deco == SPIRV_DECORATION_BINDING {
+                if wc != 4u64 { fail ModuleError.MalformedDecoration }
+                bindings.push(SpirvDecoration { id, value: word_at(bytes, at + 3u64) })
+            } else if deco == SPIRV_DECORATION_NON_WRITABLE {
+                if wc != 3u64 { fail ModuleError.MalformedDecoration }
+                non_writable_ids.push(id)
+            } else if deco == SPIRV_DECORATION_NON_READABLE {
+                if wc != 3u64 { fail ModuleError.MalformedDecoration }
+                non_readable_ids.push(id)
+            } else if deco == SPIRV_DECORATION_BUFFER_BLOCK {
+                if wc != 3u64 { fail ModuleError.MalformedDecoration }
+                buffer_blocks.push(id)
+            } else if deco == SPIRV_DECORATION_NO_CONTRACTION {
+                if wc != 3u64 { fail ModuleError.MalformedDecoration }
+                has_no_contraction = true
+            }
+        } else if op == SPIRV_OP_MEMBER_DECORATE {
+            if wc < 4u64 { fail ModuleError.MalformedDecoration }
+            let struct_id = word_at(bytes, at + 1u64)
+            let deco = word_at(bytes, at + 3u64)
+            check_id(struct_id, bound)?
+            if deco == SPIRV_DECORATION_NON_WRITABLE {
+                if wc != 4u64 { fail ModuleError.MalformedDecoration }
+                let _ = readonly_members.insert((struct_id, word_at(bytes, at + 2u64)))
+            }
+        } else if op == SPIRV_OP_VARIABLE {
+            if wc < 4u64 || wc > 5u64 { fail ModuleError.MalformedVariable }
+            let type_id = word_at(bytes, at + 1u64)
+            let result_id = word_at(bytes, at + 2u64)
+            let storage_class = word_at(bytes, at + 3u64)
+            check_id(type_id, bound)?
+            check_id(result_id, bound)?
+            if wc == 5u64 {
+                let init_id = word_at(bytes, at + 4u64)
+                check_id(init_id, bound)?
+            }
+            variables.push(SpirvVariable { id: result_id, type_id, storage_class })
+        } else if op == SPIRV_OP_TYPE_POINTER {
+            if wc != 4u64 { fail ModuleError.MalformedType }
+            let result_id = word_at(bytes, at + 1u64)
+            let storage_class = word_at(bytes, at + 2u64)
+            let pointee_id = word_at(bytes, at + 3u64)
+            check_id(result_id, bound)?
+            check_id(pointee_id, bound)?
+            pointers.push(SpirvPointerType { id: result_id, storage_class, pointee_type_id: pointee_id })
+        } else if op == SPIRV_OP_TYPE_IMAGE {
+            if wc < 9u64 || wc > 10u64 { fail ModuleError.MalformedType }
+            let result_id = word_at(bytes, at + 1u64)
+            let sampled_type_id = word_at(bytes, at + 2u64)
+            check_id(result_id, bound)?
+            check_id(sampled_type_id, bound)?
+            images.push(SpirvImageType {
+                id: result_id
+                format: word_at(bytes, at + 8u64)
+                dim: word_at(bytes, at + 3u64)
+                depth: word_at(bytes, at + 4u64)
+                arrayed: word_at(bytes, at + 5u64)
+                multisampled: word_at(bytes, at + 6u64)
+                sampled: word_at(bytes, at + 7u64)
+            })
+        } else if op == SPIRV_OP_TYPE_SAMPLER {
+            if wc != 2u64 { fail ModuleError.MalformedType }
+            let result_id = word_at(bytes, at + 1u64)
+            check_id(result_id, bound)?
+            samplers.push(result_id)
+        } else if op == SPIRV_OP_TYPE_SAMPLED_IMAGE {
+            if wc != 3u64 { fail ModuleError.MalformedType }
+            let result_id = word_at(bytes, at + 1u64)
+            let image_type_id = word_at(bytes, at + 2u64)
+            check_id(result_id, bound)?
+            check_id(image_type_id, bound)?
+            sampled_images.push(result_id)
+        } else if op == SPIRV_OP_TYPE_STRUCT {
+            if wc < 2u64 { fail ModuleError.MalformedType }
+            let result_id = word_at(bytes, at + 1u64)
+            check_id(result_id, bound)?
+            let mw = 2u64
+            // Member decorations precede type declarations. A mixed block is writable.
+            let all_readonly = wc > 2u64
+            while mw < wc {
+                check_id(word_at(bytes, at + mw), bound)?
+                if all_readonly && !readonly_members.contains((result_id, (mw - 2u64).to_u32())) {
+                    all_readonly = false
+                }
+                mw += 1u64
+            }
+            if all_readonly { non_writable_ids.push(result_id) }
+        } else if op == SPIRV_OP_TYPE_ARRAY {
+            if wc != 4u64 { fail ModuleError.MalformedType }
+            let result_id = word_at(bytes, at + 1u64)
+            let elem_id = word_at(bytes, at + 2u64)
+            let length_id = word_at(bytes, at + 3u64)
+            check_id(result_id, bound)?
+            check_id(elem_id, bound)?
+            check_id(length_id, bound)?
+            array_types.push(SpirvArrayType { id: result_id, elem_type_id: elem_id })
+        } else if op == SPIRV_OP_TYPE_RUNTIME_ARRAY {
+            if wc != 3u64 { fail ModuleError.MalformedType }
+            let result_id = word_at(bytes, at + 1u64)
+            let elem_id = word_at(bytes, at + 2u64)
+            check_id(result_id, bound)?
+            check_id(elem_id, bound)?
+            array_types.push(SpirvArrayType { id: result_id, elem_type_id: elem_id })
+        }
+        at += wc
+    }
+    for p in pending_local_size_ids {
+        let x = constant_value(constants.view_of(), p.x_id)
+        let y = constant_value(constants.view_of(), p.y_id)
+        let z = constant_value(constants.view_of(), p.z_id)
+        match x {
+            .None => fail ModuleError.MalformedExecutionMode
+            .Some(xv) => match y {
+                .None => fail ModuleError.MalformedExecutionMode
+                .Some(yv) => match z {
+                    .None => fail ModuleError.MalformedExecutionMode
+                    .Some(zv) => local_sizes.push(SpirvLocalSize { entry_id: p.entry_id, x: xv, y: yv, z: zv })
+                }
+            }
+        }
+    }
+    let seen_ids: Vec<u32> = Vec.with_capacity<u32>(local_sizes.len())
+    for ls in local_sizes { seen_ids.push(ls.entry_id) }
+    seen_ids.sort()
+    for i in 1..seen_ids.len() {
+        if seen_ids[i] == seen_ids[i - 1u64] {
+            fail ModuleError.DuplicateLocalSize { entry_id: seen_ids[i] }
+        }
+    }
+    for i in 0..entries.len() {
+        for j in i + 1u64..entries.len() {
+            if entries[i].execution_model == entries[j].execution_model && entries[i].name == entries[j].name {
+                fail ModuleError.DuplicateEntryPoint { name: entries[j].name.clone() }
+            }
+        }
+    }
+    for i in 0..entries.len() {
+        let entry_id = entries[i].id
+        for k in 0..local_sizes.len() {
+            let ls = local_sizes[k]
+            if ls.entry_id == entry_id {
+                entries[i].local_size = [ls.x, ls.y, ls.z]
+                entries[i].has_local_size = true
+            }
+        }
+    }
+    let resolved_bindings: Vec<SpirvBinding> = []
+    for vi in 0..variables.len() {
+        let v = variables[vi]
+        if v.storage_class == SPIRV_SC_PUSH_CONSTANT {
+            if !has_push_constants {
+                has_push_constants = true
+                push_constant_var_id = v.id
+            }
+            continue
+        }
+        if v.storage_class != SPIRV_SC_UNIFORM_CONSTANT && v.storage_class != SPIRV_SC_UNIFORM && v.storage_class != SPIRV_SC_STORAGE_BUFFER {
+            continue
+        }
+        match decoration_value(bindings.view_of(), v.id) {
+            .None => continue
+            .Some(binding_number) => {
+                let set_number = match decoration_value(descriptor_sets.view_of(), v.id) {
+                    .Some(s) => s
+                    .None => 0u32
+                }
+                let pointee = match pointer_type_for(pointers.view_of(), v.type_id) {
+                    .Some(p) => p.pointee_type_id
+                    .None => v.type_id
+                }
+                let base_type = unwrap_array_type(array_types.view_of(), pointee)
+                let non_writable = contains_id(non_writable_ids.view_of(), v.id) || contains_id(non_writable_ids.view_of(), base_type)
+                let kind: SpirvDescriptorKind = if v.storage_class == SPIRV_SC_UNIFORM_CONSTANT {
+                    classify_constant_kind(
+                        array_types.view_of(),
+                        images.view_of(),
+                        samplers.view_of(),
+                        sampled_images.view_of(),
+                        pointee,
+                    )
+                } else if v.storage_class == SPIRV_SC_STORAGE_BUFFER {
+                    if non_writable { .StorageBufferReadOnly } else { .StorageBuffer }
+                } else if contains_id(buffer_blocks.view_of(), base_type) {
+                    if non_writable { .StorageBufferReadOnly } else { .StorageBuffer }
+                } else {
+                    .UniformBuffer
+                }
+                let storage_format: Option<gpu.TextureFormat> = .None
+                let storage_access: Option<gpu.StorageAccess> = .None
+                if kind is .StorageImage {
+                    for image in images {
+                        if image.id == base_type { storage_format = spirv_storage_format(image.format) }
+                    }
+                    storage_access = if non_writable { .Some(.ReadOnly) }
+                        else if contains_id(non_readable_ids, v.id) { .Some(.WriteOnly) }
+                        else { .Some(.ReadWrite) }
+                }
+                resolved_bindings.push(SpirvBinding {
+                    storage_format, storage_access,
+                    var_id: v.id,
+                    manifest_kind: if base_type == pointee { spirv_manifest_kind(kind, images, base_type) } else { .None },
+                    set: set_number,
+                    binding: binding_number,
+                    kind,
+                    non_writable,
+                })
+            }
+        }
+    }
+    resolved_bindings.sort_by(|a, b| {
+        if a.set < b.set { .Less }
+        else if a.set > b.set { .Greater }
+        else if a.binding < b.binding { .Less }
+        else if a.binding > b.binding { .Greater }
+        else if a.var_id < b.var_id { .Less }
+        else if a.var_id > b.var_id { .Greater }
+        else { .Equal }
+    })
+    SpirvInfo {
+        names: move names,
+        version,
+        version_major: major,
+        version_minor: minor,
+        bound,
+        entry_points: move entries,
+        bindings: move resolved_bindings,
+        has_push_constants,
+        push_constant_var_id,
+        has_no_contraction,
+        instruction_count,
+    }
+}
+
+pub fn SpirvInfo.entry(info: SpirvInfo, name: str) -> Option<SpirvEntryPoint> {
+    for i in 0..info.entry_points.len() {
+        let e = info.entry_points[i]
+        if e.name == name {
+            return .Some(SpirvEntryPoint {
+                execution_model: e.execution_model,
+                stage: e.stage,
+                id: e.id,
+                name: e.name.clone(),
+                local_size: e.local_size,
+                has_local_size: e.has_local_size,
+            })
+        }
+    }
+    .None
+}
+
+pub fn SpirvInfo.local_size_for(info: SpirvInfo, entry_id: u32) -> Option<[u32; 3]> {
+    for i in 0..info.entry_points.len() {
+        let e = info.entry_points[i]
+        if e.id == entry_id && e.has_local_size { return .Some(e.local_size) }
+    }
+    .None
+}
+
+pub fn SpirvInfo.binding_for(info: SpirvInfo, set: u32, binding: u32) -> Option<SpirvBinding> {
+    for i in 0..info.bindings.len() {
+        let b = info.bindings[i]
+        if b.set == set && b.binding == binding { return .Some(b) }
+    }
+    .None
+}
+
+pub fn validate_spirv_module(bytes: [u8], entry: str, stage: StageMask, workgroup: Option<[u32; 3]>) -> SpirvInfo fails { ModuleError } {
+    if std.text.len(entry) == 0u64 { fail ModuleError.EmptyEntryName }
+    let expected_model = stage_exec_model(stage)?
+    let info = parse_spirv(bytes)?
+    let found = false
+    let matched_index = 0u64
+    let other_stage_model = 0u32
+    let has_other_stage = false
+    for i in 0..info.entry_points.len() {
+        let e = info.entry_points[i]
+        if e.name == entry {
+            if e.execution_model == expected_model {
+                if !found {
+                    found = true
+                    matched_index = i
+                }
+            } else if !has_other_stage {
+                has_other_stage = true
+                other_stage_model = e.execution_model
+            }
+        }
+    }
+    if !found {
+        if has_other_stage {
+            fail ModuleError.StageMismatch { expected: expected_model, actual: other_stage_model }
+        }
+        fail ModuleError.EntryPointMissing { name: entry.clone() }
+    }
+    let e = info.entry_points[matched_index]
+    if stage.contains(StageMask.compute()) {
+        if !e.has_local_size { fail ModuleError.MissingLocalSize { entry_id: e.id } }
+        let ls = e.local_size
+        validate_wg_numbers(ls[0], ls[1], ls[2])?
+        match workgroup {
+            .Some(want) => {
+                if ls[0] != want[0] || ls[1] != want[1] || ls[2] != want[2] {
+                    fail ModuleError.WorkgroupMismatch {
+                        expected_x: want[0], expected_y: want[1], expected_z: want[2],
+                        actual_x: ls[0], actual_y: ls[1], actual_z: ls[2],
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    info
+}
+
+priv fn validate_entry_name(entry: str) -> () fails { ModuleError } {
+    let len = std.text.len(entry)
+    if len == 0u64 { fail ModuleError.EmptyEntryName }
+    if len > MAX_ENTRY_NAME_BYTES { fail ModuleError.InvalidEntryName }
+    if !is_ident_start(std.text.byte(entry, 0u64)) { fail ModuleError.InvalidEntryName }
+    for i in 1..len {
+        if !is_ident_byte(std.text.byte(entry, i)) { fail ModuleError.InvalidEntryName }
+    }
+}
+
+priv fn source_next_token(bytes: [u8], mut pos: u64, nested_comments: bool) -> Option<MslToken> {
+    let n = bytes.len()
+    loop {
+        let skipping = true
+        while pos < n && skipping {
+            let b = bytes[pos]
+            if is_space_byte(b) {
+                pos += 1u64
+            } else if b == 47u8 && pos + 1u64 < n && bytes[pos + 1u64] == 47u8 {
+                pos += 2u64
+                while pos < n && bytes[pos] != 10u8 { pos += 1u64 }
+            } else if b == 47u8 && pos + 1u64 < n && bytes[pos + 1u64] == 42u8 {
+                pos += 2u64
+                let depth = 1u64
+                while pos < n && depth > 0u64 {
+                    if bytes[pos] == 42u8 && pos + 1u64 < n && bytes[pos + 1u64] == 47u8 {
+                        pos += 2u64
+                        depth -= 1u64
+                    } else if nested_comments && bytes[pos] == 47u8 && pos + 1u64 < n && bytes[pos + 1u64] == 42u8 {
+                        pos += 2u64
+                        depth += 1u64
+                    } else {
+                        pos += 1u64
+                    }
+                }
+            } else {
+                skipping = false
+            }
+        }
+        if pos >= n { return .None }
+        let b = bytes[pos]
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            pos += 1u64
+            let closed = false
+            while pos < n && !closed {
+                let c = bytes[pos]
+                if c == 92u8 && pos + 1u64 < n {
+                    pos += 2u64
+                } else if c == quote || c == 10u8 {
+                    pos += 1u64
+                    closed = true
+                } else {
+                    pos += 1u64
+                }
+            }
+            continue
+        }
+        if is_ident_start(b) {
+            let start = pos
+            pos += 1u64
+            while pos < n && is_ident_byte(bytes[pos]) { pos += 1u64 }
+            return .Some(MslToken { kind: MSL_TOK_IDENT, start, end: pos })
+        }
+        let start = pos
+        pos += 1u64
+        if b == 40u8 { return .Some(MslToken { kind: MSL_TOK_LPAREN, start, end: pos }) }
+        if b == 41u8 { return .Some(MslToken { kind: MSL_TOK_RPAREN, start, end: pos }) }
+        if b == 91u8 { return .Some(MslToken { kind: MSL_TOK_LBRACKET, start, end: pos }) }
+        if b == 93u8 { return .Some(MslToken { kind: MSL_TOK_RBRACKET, start, end: pos }) }
+        if b == 123u8 { return .Some(MslToken { kind: MSL_TOK_LBRACE, start, end: pos }) }
+        if b == 125u8 { return .Some(MslToken { kind: MSL_TOK_RBRACE, start, end: pos }) }
+        if b == 59u8 { return .Some(MslToken { kind: MSL_TOK_SEMI, start, end: pos }) }
+        return .Some(MslToken { kind: MSL_TOK_OTHER, start, end: pos })
+    }
+    .None
+}
+
+priv fn msl_tokens(bytes: [u8]) -> Vec<MslToken> {
+    let out: Vec<MslToken> = Vec.with_capacity<MslToken>(64u64)
+    let pos = 0u64
+    while pos < bytes.len() {
+        match source_next_token(bytes, mut pos, false) {
+            .Some(t) => out.push(t)
+            .None => break
+        }
+    }
+    out
+}
+
+priv fn tok_is(bytes: [u8], tok: MslToken, s: str) -> bool {
+    let len = tok.end - tok.start
+    if len != std.text.len(s) { return false }
+    for i in 0..len {
+        if bytes[tok.start + i] != std.text.byte(s, i) { return false }
+    }
+    true
+}
+
+priv fn msl_stage_name(bytes: [u8], tok: MslToken) -> Option<StageMask> {
+    if tok.kind != MSL_TOK_IDENT { return .None }
+    if tok_is(bytes, tok, "kernel") { return .Some(StageMask.compute()) }
+    if tok_is(bytes, tok, "vertex") { return .Some(StageMask.vertex()) }
+    if tok_is(bytes, tok, "fragment") { return .Some(StageMask.fragment()) }
+    .None
+}
+
+priv fn msl_token_text(bytes: [u8], tok: MslToken) -> str {
+    let s: str = std.text.from_utf8_slice(bytes[tok.start..tok.end]) ?? ""
+    s
+}
+
+priv fn msl_has_entry(entries: [MslEntry], name: str, stage: StageMask) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].name == name && entries[i].stage.bits == stage.bits { return true }
+    }
+    false
+}
+
+priv fn msl_after_group(toks: [MslToken], at: u64, close: u8) -> Option<u64> {
+    let open = toks[at].kind
+    let depth = 1u64
+    for i in at + 1u64..toks.len() {
+        let k = toks[i].kind
+        if k == open { depth += 1u64 }
+        if k == close {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i + 1u64) }
+        }
+        if k == MSL_TOK_SEMI || k == MSL_TOK_LBRACE || k == MSL_TOK_RBRACE { return .None }
+    }
+    .None
+}
+
+priv fn msl_entries_from_bytes(bytes: [u8]) -> Vec<MslEntry> {
+    let out: Vec<MslEntry> = []
+    let toks = msl_tokens(bytes)
+    let nt = toks.len()
+    let i = 0u64
+    while i < nt {
+        let tok = toks[i]
+        let qual_stage: Option<StageMask> = .None
+        let decl_start: u64 = i + 1u64
+        let skip_to: u64 = i + 1u64
+        let matched_qual = false
+        if tok.kind == MSL_TOK_LBRACKET && i + 4u64 < nt
+            && toks[i + 1u64].kind == MSL_TOK_LBRACKET
+            && toks[i + 2u64].kind == MSL_TOK_IDENT
+            && toks[i + 3u64].kind == MSL_TOK_RBRACKET
+            && toks[i + 4u64].kind == MSL_TOK_RBRACKET {
+            match msl_stage_name(bytes, toks[i + 2u64]) {
+                .Some(st) => {
+                    qual_stage = .Some(st)
+                    decl_start = i + 5u64
+                    skip_to = i + 5u64
+                    matched_qual = true
+                }
+                .None => {}
+            }
+        } else {
+            match msl_stage_name(bytes, tok) {
+                .Some(st) => {
+                    qual_stage = .Some(st)
+                    decl_start = i + 1u64
+                    skip_to = i + 1u64
+                    matched_qual = true
+                }
+                .None => {}
+            }
+        }
+        if !matched_qual {
+            i += 1u64
+            continue
+        }
+        let st = match qual_stage {
+            .Some(s) => s
+            .None => { i += 1u64; continue }
+        }
+        let j = decl_start
+        let found_name: Option<MslToken> = .None
+        while j < nt {
+            let t = toks[j]
+            if t.kind == MSL_TOK_LBRACKET {
+                let .Some(after) = msl_after_group(toks, j, MSL_TOK_RBRACKET) else { break }
+                j = after
+                continue
+            }
+            if t.kind == MSL_TOK_LPAREN {
+                let .Some(after) = msl_after_group(toks, j, MSL_TOK_RPAREN) else { break }
+                if j > decl_start && toks[j - 1u64].kind == MSL_TOK_IDENT {
+                    found_name = .Some(toks[j - 1u64])
+                }
+                j = after
+                break
+            } else if t.kind == MSL_TOK_SEMI || t.kind == MSL_TOK_LBRACE || t.kind == MSL_TOK_RBRACE {
+                break
+            }
+            j += 1u64
+        }
+        match found_name {
+            .Some(ntok) => {
+                let name = msl_token_text(bytes, ntok)
+                if !msl_has_entry(out.view_of(), name, st) {
+                    out.push(MslEntry { name, stage: st })
+                }
+            }
+            .None => {}
+        }
+        i = if j > skip_to { j } else { skip_to }
+    }
+    out
+}
+
+pub fn extract_msl_entries(source: str) -> Vec<MslEntry> {
+    let bytes: [u8] = source
+    let entries: Vec<MslEntry> = []
+    let len = bytes.len()
+    if len == 0u64 || len > MAX_MSL_BYTES { return entries }
+    if !std.bytes.is_valid_utf8(bytes) { return entries }
+    msl_entries_from_bytes(bytes)
+}
+
+pub fn validate_msl(source: str, entry: str, stage: StageMask = StageMask.empty()) -> () fails { ModuleError } {
+    let bytes: [u8] = source
+    validate_msl_bytes(bytes, entry, stage)?
+}
+
+pub fn validate_msl_bytes(bytes: [u8], entry: str, stage: StageMask = StageMask.empty()) -> () fails { ModuleError } {
+    let len = bytes.len()
+    if len == 0u64 { fail ModuleError.EmptyModule }
+    if len > MAX_MSL_BYTES { fail ModuleError.TooLarge { len, max: MAX_MSL_BYTES } }
+    validate_entry_name(entry)?
+    let restricted = !stage.is_empty()
+    let expected_model: Option<u32> = if restricted { .Some(stage_exec_model(stage)?) } else { .None }
+    let has_non_whitespace = false
+    for i in 0..len {
+        let b = bytes[i]
+        if b == 0u8 { fail ModuleError.EmbeddedNul { offset: i } }
+        if !is_space_byte(b) { has_non_whitespace = true }
+    }
+    if !has_non_whitespace { fail ModuleError.EmptyModule }
+    if !std.bytes.is_valid_utf8(bytes) { fail ModuleError.InvalidUtf8 }
+    let entries = msl_entries_from_bytes(bytes)
+    let found = false
+    let other_stage: Option<StageMask> = .None
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.name == entry {
+            if !restricted || e.stage.bits == stage.bits {
+                found = true
+                break
+            }
+            other_stage = .Some(e.stage)
+        }
+    }
+    if found { return }
+    match expected_model {
+        .Some(want_model) => {
+            match other_stage {
+                .Some(actual_stage) => {
+                    let actual_model = stage_exec_model(actual_stage)?
+                    fail ModuleError.StageMismatch { expected: want_model, actual: actual_model }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    fail ModuleError.EntryPointMissing { name: entry.clone() }
+}
+
+priv fn validate_metallib_section(len: u64, offset: u64, size: u64) -> () fails { ModuleError } {
+    if offset > len || size > len - offset {
+        fail ModuleError.MalformedContainer
+    }
+}
+
+pub fn validate_metallib(bytes: [u8], entry: str = "") -> () fails { ModuleError } {
+    let len = bytes.len()
+    if len == 0u64 { fail ModuleError.EmptyModule }
+    if len < MIN_METALLIB_BYTES { fail ModuleError.TooShort { len, need: MIN_METALLIB_BYTES } }
+    if len > MAX_METALLIB_BYTES { fail ModuleError.TooLarge { len, max: MAX_METALLIB_BYTES } }
+    let magic = std.bytes.load_u32_le(bytes, 0u64)
+    if magic != METALLIB_MAGIC { fail ModuleError.BadMagic }
+    let declared = std.bytes.load_u64_le(bytes, 16u64)
+    if declared != len { fail ModuleError.SizeMismatch { declared, actual: len } }
+    validate_metallib_section(len, std.bytes.load_u64_le(bytes, 24u64), std.bytes.load_u64_le(bytes, 32u64))?
+    validate_metallib_section(len, std.bytes.load_u64_le(bytes, 40u64), std.bytes.load_u64_le(bytes, 48u64))?
+    validate_metallib_section(len, std.bytes.load_u64_le(bytes, 56u64), std.bytes.load_u64_le(bytes, 64u64))?
+    validate_metallib_section(len, std.bytes.load_u64_le(bytes, 72u64), std.bytes.load_u64_le(bytes, 80u64))?
+    if std.text.len(entry) > 0u64 { validate_entry_name(entry)? }
+}
+
+priv fn validate_dxbc(bytes: [u8]) -> () fails { ModuleError } {
+    let len = bytes.len()
+    if len < DXBC_MIN_BYTES { fail ModuleError.TooShort { len, need: DXBC_MIN_BYTES } }
+    let declared = std.bytes.load_u32_le(bytes, 24u64).to_u64()
+    if declared != len { fail ModuleError.SizeMismatch { declared, actual: len } }
+    let chunk_count = std.bytes.load_u32_le(bytes, 28u64)
+    let table_bytes = chunk_count.to_u64() * 4u64
+    if table_bytes > len - DXBC_MIN_BYTES { fail ModuleError.MalformedContainer }
+    let table_end = DXBC_MIN_BYTES + table_bytes
+    let i = 0u32
+    while i < chunk_count {
+        let offset = std.bytes.load_u32_le(bytes, DXBC_MIN_BYTES + i.to_u64() * 4u64).to_u64()
+        if offset < table_end || offset > len || len - offset < DXBC_CHUNK_HEADER_BYTES {
+            fail ModuleError.MalformedContainer
+        }
+        let size = std.bytes.load_u32_le(bytes, offset + 4u64).to_u64()
+        if size > len - offset - DXBC_CHUNK_HEADER_BYTES { fail ModuleError.MalformedContainer }
+        i += 1u32
+    }
+}
+
+pub fn validate_dxil(bytes: [u8]) -> () fails { ModuleError } {
+    let len = bytes.len()
+    if len == 0u64 { fail ModuleError.EmptyModule }
+    if len > MAX_DXIL_BYTES { fail ModuleError.TooLarge { len, max: MAX_DXIL_BYTES } }
+    if len < 4u64 { fail ModuleError.TooShort { len, need: 4u64 } }
+    let magic = std.bytes.load_u32_le(bytes, 0u64)
+    if magic == DXBC_MAGIC {
+        validate_dxbc(bytes)?
+        return
+    }
+    if magic == DXIL_BITCODE_MAGIC { return }
+    fail ModuleError.BadMagic
+}
+
+priv fn validate_wgsl_bytes(bytes: [u8]) -> () fails { ModuleError } {
+    let len = bytes.len()
+    if len == 0u64 { fail ModuleError.EmptyModule }
+    if len > MAX_MSL_BYTES { fail ModuleError.TooLarge { len, max: MAX_MSL_BYTES } }
+    let has_non_whitespace = false
+    for i in 0..len {
+        let b = bytes[i]
+        if b == 0u8 { fail ModuleError.EmbeddedNul { offset: i } }
+        if !is_space_byte(b) { has_non_whitespace = true }
+    }
+    if !has_non_whitespace { fail ModuleError.EmptyModule }
+    if !std.bytes.is_valid_utf8(bytes) { fail ModuleError.InvalidUtf8 }
+}
+
+priv fn fresh_module(format: gpu.ShaderFormat, entry: str, stage: StageMask, workgroup: [u32; 3], move bytes: Vec<u8>) -> ShaderModule {
+    ShaderModule { format, entry: entry.clone(), stage, workgroup, bytes: move bytes }
+}
+
+pub fn ShaderModule.from_spirv(bytes: [u8], entry: str, stage: StageMask, workgroup: [u32; 3]) -> ShaderModule fails { ModuleError } {
+    let wg_opt: Option<[u32; 3]> = if stage.contains(StageMask.compute()) { .Some(workgroup) } else { .None }
+    let _ = validate_spirv_module(bytes, entry, stage, wg_opt)?
+    let buf: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    buf.push_bytes(bytes)
+    fresh_module(.Spirv, entry, stage, workgroup, move buf)
+}
+
+pub fn ShaderModule.from_wgsl(source: str, entry: str, stage: StageMask, workgroup: [u32; 3]) -> ShaderModule fails { ModuleError } {
+    let m = fresh_module(.Wgsl, entry, stage, workgroup, std.bytes.of_str(source))
+    m.validate()?
+    move m
+}
+
+pub fn ShaderModule.from_msl(source: str, entry: str, stage: StageMask, workgroup: [u32; 3]) -> ShaderModule fails { ModuleError } {
+    let len = std.text.len(source)
+    if len == 0u64 { fail ModuleError.EmptyModule }
+    if len > MAX_MSL_BYTES { fail ModuleError.TooLarge { len, max: MAX_MSL_BYTES } }
+    validate_entry_name(entry)?
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    buf.push_str(source)
+    validate_msl_bytes(buf.view_of(), entry, stage)?
+    if stage.contains(StageMask.compute()) { validate_wg_numbers(workgroup[0], workgroup[1], workgroup[2])? }
+    fresh_module(.Msl, entry, stage, workgroup, move buf)
+}
+
+pub fn ShaderModule.from_msl_bytes(bytes: [u8], entry: str, stage: StageMask, workgroup: [u32; 3]) -> ShaderModule fails { ModuleError } {
+    validate_msl_bytes(bytes, entry, stage)?
+    if stage.contains(StageMask.compute()) { validate_wg_numbers(workgroup[0], workgroup[1], workgroup[2])? }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    buf.push_bytes(bytes)
+    fresh_module(.Msl, entry, stage, workgroup, move buf)
+}
+
+pub fn ShaderModule.from_metallib(bytes: [u8], entry: str, stage: StageMask, workgroup: [u32; 3]) -> ShaderModule fails { ModuleError } {
+    validate_metallib(bytes)?
+    validate_entry_name(entry)?
+    let _ = stage_exec_model(stage)?
+    if stage.contains(StageMask.compute()) { validate_wg_numbers(workgroup[0], workgroup[1], workgroup[2])? }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    buf.push_bytes(bytes)
+    fresh_module(.Metallib, entry, stage, workgroup, move buf)
+}
+
+pub fn ShaderModule.from_dxil(bytes: [u8], entry: str, stage: StageMask, workgroup: [u32; 3]) -> ShaderModule fails { ModuleError } {
+    validate_dxil(bytes)?
+    validate_entry_name(entry)?
+    let _ = stage_exec_model(stage)?
+    if stage.contains(StageMask.compute()) { validate_wg_numbers(workgroup[0], workgroup[1], workgroup[2])? }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    buf.push_bytes(bytes)
+    fresh_module(.Dxil, entry, stage, workgroup, move buf)
+}
+
+pub fn ShaderModule.validate(m: ShaderModule) -> () fails { ModuleError } {
+    if std.text.len(m.entry) == 0u64 { fail ModuleError.EmptyEntryName }
+    match m.format {
+        .Spirv => {
+            let wg_opt: Option<[u32; 3]> = if m.stage.contains(StageMask.compute()) { .Some(m.workgroup) } else { .None }
+            let _ = validate_spirv_module(m.bytes.view_of(), m.entry, m.stage, wg_opt)?
+        }
+        .Msl => {
+            validate_msl_bytes(m.bytes.view_of(), m.entry, m.stage)?
+            if m.stage.contains(StageMask.compute()) {
+                validate_wg_numbers(m.workgroup[0], m.workgroup[1], m.workgroup[2])?
+            }
+        }
+        .Metallib => {
+            validate_metallib(m.bytes.view_of())?
+            validate_entry_name(m.entry)?
+            let _ = stage_exec_model(m.stage)?
+            if m.stage.contains(StageMask.compute()) {
+                validate_wg_numbers(m.workgroup[0], m.workgroup[1], m.workgroup[2])?
+            }
+        }
+        .Dxil => {
+            validate_dxil(m.bytes.view_of())?
+            validate_entry_name(m.entry)?
+            let _ = stage_exec_model(m.stage)?
+            if m.stage.contains(StageMask.compute()) {
+                validate_wg_numbers(m.workgroup[0], m.workgroup[1], m.workgroup[2])?
+            }
+        }
+        .Wgsl => {
+            validate_wgsl_bytes(m.bytes.view_of())?
+            validate_entry_name(m.entry)?
+            let _ = stage_exec_model(m.stage)?
+            if m.stage.contains(StageMask.compute()) {
+                validate_wg_numbers(m.workgroup[0], m.workgroup[1], m.workgroup[2])?
+            }
+        }
+    }
+}
+
+pub fn ShaderModule.digest(m: ShaderModule) -> gpu.CacheKey {
+    gpu.CacheKey.hash_bytes(m.bytes.view_of())
+}

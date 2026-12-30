@@ -118,6 +118,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `motion`: springs, easing curves and sequences
 - `noise`: seeded procedural noise
 - `shader`: WGSL fragment shaders that also run on the CPU
+- `shader_reflect`: shader layouts, slot mapping, SPIR-V/MSL checks and variant cache
 - `svg`: parses SVG and draws it on the CPU
 - `time`: time zones
 - `timeline`: frame and shutter timing for video

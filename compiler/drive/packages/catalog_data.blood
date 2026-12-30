@@ -24,7 +24,7 @@ priv struct PkgCatalogEntry {
 }
 
 /// Public first-party packages in `pkg/README.md` category and row order.
-priv const PKG_CATALOG: [PkgCatalogEntry; 128] = [
+priv const PKG_CATALOG: [PkgCatalogEntry; 129] = [
     PkgCatalogEntry { name: r#"arrow"#, category: r#"Data formats"#, summary: r#"Apache Arrow arrays, record batches, compute kernels and IPC files"#, caps: r#""#, early: true, external: true, ffi: .Absent },
     PkgCatalogEntry { name: r#"cbor"#, category: r#"Data formats"#, summary: r#"CBOR encoding and decoding"#, caps: r#""#, early: true, external: true, ffi: .Absent },
     PkgCatalogEntry { name: r#"config"#, category: r#"Data formats"#, summary: r#"settings from `.env` (dotenv) and TOML, secrets kept out of errors"#, caps: r#"Env,Fs"#, early: false, external: true, ffi: .Absent },
@@ -133,6 +133,7 @@ priv const PKG_CATALOG: [PkgCatalogEntry; 128] = [
     PkgCatalogEntry { name: r#"motion"#, category: r#"Graphics, audio and time"#, summary: r#"springs, easing curves and sequences"#, caps: r#""#, early: false, external: true, ffi: .Absent },
     PkgCatalogEntry { name: r#"noise"#, category: r#"Graphics, audio and time"#, summary: r#"seeded procedural noise"#, caps: r#""#, early: false, external: true, ffi: .Absent },
     PkgCatalogEntry { name: r#"shader"#, category: r#"Graphics, audio and time"#, summary: r#"WGSL fragment shaders that also run on the CPU"#, caps: r#""#, early: false, external: true, ffi: .Absent },
+    PkgCatalogEntry { name: r#"shader_reflect"#, category: r#"Graphics, audio and time"#, summary: r#"shader layouts, slot mapping, SPIR-V/MSL checks and variant cache"#, caps: r#""#, early: false, external: true, ffi: .Absent },
     PkgCatalogEntry { name: r#"svg"#, category: r#"Graphics, audio and time"#, summary: r#"parses SVG and draws it on the CPU"#, caps: r#""#, early: false, external: true, ffi: .Absent },
     PkgCatalogEntry { name: r#"time"#, category: r#"Graphics, audio and time"#, summary: r#"time zones"#, caps: r#"Fs"#, early: false, external: true, ffi: .Absent },
     PkgCatalogEntry { name: r#"timeline"#, category: r#"Graphics, audio and time"#, summary: r#"frame and shutter timing for video"#, caps: r#""#, early: false, external: true, ffi: .Absent },
