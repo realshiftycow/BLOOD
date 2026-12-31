@@ -236,6 +236,7 @@ Migration {
         .Note { symbol: "http.uring.shutdown_rd", message: "now takes fd: std.os.BorrowedFd instead of fd: i32 (pass fd.borrow())", origin: .Blood }
         .Note { symbol: "http.uring.shutdown_rdwr", message: "now takes fd: std.os.BorrowedFd instead of fd: i32 (pass fd.borrow())", origin: .Blood }
         .Note { symbol: "http.uring.tune_tcp", message: "now takes fd: std.os.BorrowedFd instead of fd: i32 (pass fd.borrow())", origin: .Blood }
+        .Note { symbol: "image.Filter", message: "added Hermite and Gaussian variants; update exhaustive matches on image.Filter", origin: .Blood }
         .Note { symbol: "jwt.Validation", message: "replaces audience: Option<str> and require_aud: bool with audience: Validation.AudiencePolicy = .Absent (Absent, Contains(str), RequireNonEmpty, Any); default .Absent rejects any present aud claim with Error.InvalidAudience (RFC 7519 section 4.1.3)", origin: .Blood }
         .Note { symbol: "log.Ring.Buffer.drain", message: "now returns Vec<std.log.Record> (log.OwnedRecord moved to std.log.Record)", origin: .Blood }
         .Note { symbol: "log.Ring.Buffer.snapshot", message: "now returns Vec<std.log.Record> (log.OwnedRecord moved to std.log.Record)", origin: .Blood }
