@@ -1,0 +1,20 @@
+/// -S / --smart-case: Unicode Uppercase property parity for smart-case folding.
+namespace bgrep
+
+test "smart-case treats Unicode Uppercase scalars as uppercase" {
+    for pat in ["ℝ value", "Ⅰ value", "Ⓐ value", "É value"] {
+        assert !argv_opts(["-F", "-S", pat.clone()])?.ignore_case
+        assert !argv_opts(["-S", pat.clone()])?.ignore_case
+        assert !argv_opts(["-P", "-S", pat.clone()])?.ignore_case
+    }
+    assert !argv_opts(["-S", "\\u{211d} value"])?.ignore_case
+    assert !argv_opts(["-S", "ℝ value+"])?.ignore_case
+    for pat in ["ǅ value", "ᵃ value", "é value"] {
+        assert argv_opts(["-F", "-S", pat.clone()])?.ignore_case
+        assert argv_opts(["-S", pat.clone()])?.ignore_case
+    }
+    assert argv_opts(["-F", "-S", "-i", "ℝ value"])?.ignore_case
+    assert !argv_opts(["-F", "-S", "-s", "é value"])?.ignore_case
+    assert whole_out("ℝ VALUE\nℝ value\n", argv_opts(["-F", "-S", "ℝ value"])?)? == "a.txt:2:ℝ value\n"
+    assert whole_out("ℝ VALUE\n", argv_opts(["-F", "-S", "-i", "ℝ value"])?)? == "a.txt:1:ℝ VALUE\n"
+}
