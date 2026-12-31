@@ -15,7 +15,10 @@ priv fn webjs_keyword_kind(line: [u8], from: u64, to: u64, dialect: JsDialect, m
         5 => if kw_has_b0(0x014C252700000001u64, b0) { kw_tag_n(line, from, 5, b"ArrayTasyncKawaitkbreakCcatchDclassKconstKfalseVinferqkeyofqnevertsuperVthrowEwhileDyieldE") } else { 0u8 },
         6 => if kw_has_b0(0x000EF11A00020000u64, b0) { kw_tag_n(line, from, 6, b"RecordTbiginttdeletekexportKimportKmoduleqnumbertobjecttpublicqreturnEstaticKstringtswitchDsymbolttypeofk") } else { 0u8 },
         7 => if kw_has_b0(0x0010803A00008000u64, b0) { kw_tag_n(line, from, 7, b"PromiseTbooleantdeclareqdefaultKextendsKfinallyCprivatequnknownt") } else { 0u8 },
-        8 => if kw_has_b0(0x0002402500000100u64, b0) { kw_tag_n(line, from, 8, b"InfinityVabstractqcontinueCfunctionKoverrideqreadonlyq") } else { 0u8 },
+        8 => if kw_has_b0(0x0002402D00000100u64, b0) {
+            let tbl: [u8] = b"InfinityVabstractqcontinueCdebuggerSfunctionKoverrideqreadonlyq"
+            kw_tag_n(line, from, 8, tbl)
+        } else { 0u8 },
         9 => kw_tag_n(line, from, 9, b"interfaceqnamespaceqprotectedqsatisfiesqundefinedV"),
         10 => kw_tag_n(line, from, 10, b"implementsqinstanceofk"),
         _ => 0u8,
