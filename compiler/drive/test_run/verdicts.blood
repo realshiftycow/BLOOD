@@ -927,8 +927,9 @@ priv fn verdict_context_in(
 
 /// The remembered-pass policy for one run. Plain default requests get `ReadWrite`/`ReadOnly`/
 /// `WriteOnly` once the database is real, `BLOOD_RT_NOCACHE`, `BLOOD_QUERY_V2_COLD`, and
-/// `BLOOD_VERIFY_INCREMENTAL` are not `"1"`, `BLOOD_BUDGET_AUDIT` is empty, and verification
-/// remembers. When [[k2_verdict_context_with]] returns `None`, the store still opens with
+/// `BLOOD_VERIFY_INCREMENTAL` are not `"1"`, `p.lockdep` is false (`BLOOD_RT_LOCKDEP` is neither
+/// `"1"` nor `"strict"`), `BLOOD_BUDGET_AUDIT` is empty, and verification remembers. When
+/// [[k2_verdict_context_with]] returns `None`, the store still opens with
 /// `context: None` so pure VM tests with empty native link inputs keep using
 /// [[k2_verdict_pure_context]] while native, non-pure, and cutover verdicts fail closed. Non-frozen
 /// default-build-mode non-default requests
@@ -940,6 +941,7 @@ fn k2_verdicts_for(inv: CliInvocation, req: TestRequest, identity: blood.emit.Bi
     let db = inv.db.clone()
     if db == "" || blood.drive_core.env_is_one("BLOOD_RT_NOCACHE") ||
         blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD") ||
+        p.lockdep ||
         budget_audit_active() ||
         blood.emit.emit_receipt_verify_enabled()
     {
