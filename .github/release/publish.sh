@@ -35,6 +35,21 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
   if [ "$channel" = stable ]; then
     bash "$(dirname "$0")/stage-aur.sh" --render-only --manifest "$tmp/manifest.json" "$tool" "$version" "$tmp/aur"
     bash "$(dirname "$0")/stage-homebrew.sh" --manifest "$tmp/manifest.json" "$tool" "$version" "$tmp/brew"
+    manifest_json=$(read_manifest_file "$tmp/manifest.json" "$version")
+    : > "$tmp/SHA256SUMS.raw"
+    while read -r target; do
+      ext=tar.gz
+      [[ "$target" == windows-* ]] && ext=zip
+      name="$tool-$version-$target.$ext"
+      file_sha=$(sha256_of "$dir/$name")
+      want_sha=$(manifest_target_sha256 "$manifest_json" "$target")
+      [ "$file_sha" = "$want_sha" ] || die "SHA-256 mismatch for $name between archive and manifest."
+      printf '%s  %s\n' "$file_sha" "$name" >> "$tmp/SHA256SUMS.raw"
+    done < <(jq -r --arg t "$tool" '.[$t].targets[]' "$(dirname "$0")/tools.json")
+    sums_dir="${RUNNER_TEMP:-$tmp}/checksums"
+    mkdir -p "$sums_dir"
+    LC_ALL=C sort -k2,2 "$tmp/SHA256SUMS.raw" > "$sums_dir/SHA256SUMS.txt"
+    sums_sha=$(sha256_of "$sums_dir/SHA256SUMS.txt")
     pkgbuild_sha=$(sha256_of "$tmp/aur/PKGBUILD")
     srcinfo_sha=$(sha256_of "$tmp/aur/.SRCINFO")
     formula_sha=$(sha256_of "$tmp/brew/$tool.rb")
@@ -42,6 +57,7 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
       printf 'pkgbuild_sha256=%s\n' "$pkgbuild_sha"
       printf 'srcinfo_sha256=%s\n' "$srcinfo_sha"
       printf 'formula_sha256=%s\n' "$formula_sha"
+      printf 'sha256sums_sha256=%s\n' "$sums_sha"
     } >> "$GITHUB_OUTPUT"
   fi
 fi
