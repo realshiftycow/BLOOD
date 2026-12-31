@@ -435,7 +435,7 @@ test "guard ring: concurrent pushes and reclaims never hand one span out twice" 
     rt_store_u64(pair, 8, meta)
     let jobs: Vec<u64> = Vec.with_capacity<u64>(8u64)
     for i in 0..8u64 { jobs.push(pair * 256u64 + i) }
-    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_map(jobs.view_of(), guard_ring_worker)
     }
     assert outs.len() == 8u64
@@ -473,7 +473,7 @@ test "guard ring: concurrent evictions, freelists, and reclaims never duplicate 
     rt_store_u64(pair, 8u64, meta)
     let jobs: Vec<u64> = Vec.with_capacity<u64>(8u64)
     for i in 0..8u64 { jobs.push(pair * 256u64 + i) }
-    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_map(jobs.view_of(), guard_ring_freelist_worker)
     }
     assert outs.len() == 8u64

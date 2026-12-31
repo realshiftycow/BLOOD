@@ -80,6 +80,9 @@
 //   `--emit-header`; headers emitting `BLOOD_ALIGNAS` also reject `@export`
 //   consts colliding with its macro-body tokens (such as `align`), and
 //   `tools/blood-swift` now expects `BLOOD_ALIGNAS(N)` instead of `_Alignas(N)`.
+// - Compatible bundle change (no caller edits needed; kept out of `.Note` to
+//   avoid noisy rewrite output): `http.Client.Host` now lists the renamed
+//   `std.tasks.Tasks.Live` in place of `std.tasks.PoolTasks`.
 
 Migration {
     schema_version: 1
@@ -299,6 +302,7 @@ Migration {
         .Rename { from: "msgpack.decode_doc_with", to: "msgpack.Doc.decode", origin: .Blood }
         .Rename { from: "msgpack.decode_value_with", to: "msgpack.decode_value", origin: .Blood }
         .Rename { from: "msgpack.validate_with", to: "msgpack.validate", origin: .Blood }
+        .Rename { from: "std.tasks.PoolTasks", to: "std.tasks.Tasks.Live", origin: .Std }
         .Rename { from: "trie.IpNet.parse_bytes", to: "trie.IpNet.parse", origin: .Blood }
         .Rename { from: "trie.Ipv4Net.parse_bytes", to: "trie.Ipv4Net.parse", origin: .Blood }
         .Rename { from: "trie.Ipv6Net.parse_bytes", to: "trie.Ipv6Net.parse", origin: .Blood }

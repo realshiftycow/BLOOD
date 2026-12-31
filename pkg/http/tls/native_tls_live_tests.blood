@@ -764,7 +764,7 @@ test "native tls live loopback handshake peer_info buffered reads write cap empt
         std.sys.Poll.Live,
         std.sys.Clock.Live,
         std.sys.Random.Live,
-        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.tasks.Tasks = std.tasks.Tasks.Live,
         std.sys.TlsRoots.Test,
     } {
         std.sys.TlsRoots.Test.set_der([test_root_der()])
@@ -830,7 +830,7 @@ test "native tls live loopback server close_notify alpn variants and connect_sta
         std.sys.Poll.Live,
         std.sys.Clock.Live,
         std.sys.Random.Live,
-        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.tasks.Tasks = std.tasks.Tasks.Live,
         std.sys.TlsRoots.Test,
     } {
         std.sys.TlsRoots.Test.set_der([test_root_der()])
@@ -1039,7 +1039,7 @@ test "native tls live loopback rejects untrusted cert and wrong hostname without
         std.sys.Poll.Live,
         std.sys.Clock.Live,
         std.sys.Random.Live,
-        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.tasks.Tasks = std.tasks.Tasks.Live,
     } {
         provide { LiveRealPollSys, LivePollCountMem } {
             provide { LiveCountingPoll } {
@@ -1239,7 +1239,7 @@ test "native tls live loopback cancels stalled handshake read and write without 
         std.sys.Poll.Live,
         std.sys.Clock.Live,
         std.sys.Random.Live,
-        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.tasks.Tasks = std.tasks.Tasks.Live,
     } {
         provide { LiveRealPollSys, LivePollCountMem } {
             provide { LiveCountingPoll, std.sys.TlsRoots.Test, http.tls.Live } {
@@ -1610,7 +1610,7 @@ test "native tls live http stream cancels promptly without busy spin" {
         std.sys.Poll.Live,
         std.sys.Clock.Live,
         std.sys.Random.Live,
-        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.tasks.Tasks = std.tasks.Tasks.Live,
         LiveExampleLookup,
     } {
         provide { LivePollCountMem, std.sys.TlsRoots.Test } {

@@ -115,7 +115,7 @@ pub fn provide_entry_name(home: str) -> bool {
 /// grants exactly what providing it costs, `Ffi` (`service_cap`), and an Ffi layer its own
 /// ambient caps: never every host capability. Holding `std.os.Libc` once granted the whole
 /// platform but `Unsafe`, so a library that `needs { std.os.Libc }` could conjure
-/// `std.sys.SystemFs`, `std.sys.Clock.Live` or `std.tasks.PoolTasks` its caller never handed it;
+/// `std.sys.SystemFs`, `std.sys.Clock.Live` or `std.tasks.Tasks.Live` its caller never handed it;
 /// a body that wants `Fs` now holds `std.sys.Fs`, which grants `Cap.Fs`. Anywhere else an
 /// `extern service` grants nothing: its C calls stay behind the symbols its package pinned
 /// (`ffi.symbols`), so a body that holds one, an approved external callback's helper included,

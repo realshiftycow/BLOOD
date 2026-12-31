@@ -1500,7 +1500,7 @@ fn join_slices<T>(move parts: Vec<Vec<T>>, n: u64) -> Vec<T> {
 /// many leading `workers` hold this flush; `workers` grows to that count and is reused after.
 priv fn prepare_queue_into(queue: [PendingBlock], lent: u64, mut workers: Vec<SlicePrep>) -> u64 {
     let slices: Vec<WorkSlice> = if queue.len() < COMPRESS_PARALLEL_MIN { [WorkSlice { lo: 0, hi: queue.len() }] }
-        else { provide { std.tasks.Tasks = std.tasks.PoolTasks } { work_slices(queue.len(), std.tasks.Tasks.width()) } }
+        else { provide { std.tasks.Tasks = std.tasks.Tasks.Live } { work_slices(queue.len(), std.tasks.Tasks.width()) } }
     let active = slices.len()
     if workers.len() < active { workers.reserve(active - workers.len()) }
     while workers.len() < active { workers.push(SlicePrep.new()) }
@@ -1510,7 +1510,7 @@ priv fn prepare_queue_into(queue: [PendingBlock], lent: u64, mut workers: Vec<Sl
     }
     let cuts: [WorkSlice] = slices.view_of()
     let all: [SlicePrep] = workers.view_of_mut()
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_for_chunks_mut<SlicePrep>(mut all[0..active], 1, |ci: u64, mut part: [SlicePrep]| -> () {
             prepare_slice_into(queue, cuts[ci], lent, mut part[0])
         })
@@ -1763,7 +1763,7 @@ fn pack_page_slice(rows: [Row], jobs: [PageJob], remap: ReadRemap, slice: WorkSl
 /// thread otherwise. A page reads only its own rows, so the bytes never depend on the split.
 fn pack_pages(rows: [Row], jobs: [PageJob], remap: ReadRemap, parallel_min: u64) -> PackedSlice {
     if jobs.len() < parallel_min { return pack_page_slice(rows, jobs, remap, WorkSlice { lo: 0, hi: jobs.len() }) }
-    let parts: Vec<PackedSlice> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    let parts: Vec<PackedSlice> = provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         let slices = work_slices(jobs.len(), std.tasks.Tasks.width())
         std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> PackedSlice { pack_page_slice(rows, jobs, remap, s) })
     }
@@ -2095,7 +2095,7 @@ priv fn prefetch_leaves(mut cache: Cache, pages: [u32]) needs { std.sys.Fs } fai
             let decoded: Vec<Option<Vec<Row>>> = if jobs.len() < PAGE_PARALLEL_MIN {
                 decode_leaf_slice(raw_all, jobs_view, WorkSlice { lo: 0, hi: jobs.len() })
             } else {
-                provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
                     let slices = work_slices(jobs.len(), std.tasks.Tasks.width())
                     let parts: Vec<Vec<Option<Vec<Row>>>> = std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<Option<Vec<Row>>> { decode_leaf_slice(raw_all, jobs_view, s) })
                     join_slices(move parts, jobs.len())
@@ -2143,7 +2143,7 @@ priv fn decode_block_slice(
 priv fn prefetch_blocks(mut cache: Cache, ids: [u32]) needs { std.sys.Fs } fails { CacheFault } {
     if cache.mode is .Cold || cache.cache_cap_bytes == 0 || ids.len() == 0 { return }
     let .Some(old) = cache.image else { return }
-    let width: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    let width: u64 = provide { std.tasks.Tasks = std.tasks.Tasks.Live } { std.tasks.Tasks.width() }
     if width <= 1 { return }
     load_directory(mut cache)?
     let seen = Set.new<u32>()
@@ -2181,7 +2181,7 @@ priv fn prefetch_blocks(mut cache: Cache, ids: [u32]) needs { std.sys.Fs } fails
             let decoded: Vec<Option<Vec<u8>>> = if jobs.len() < BLOCK_PREFETCH_MIN {
                 decode_block_slice(raw_all, jobs_view, WorkSlice { lo: 0, hi: jobs.len() })
             } else {
-                provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
                     let slices = work_slices(jobs.len(), std.tasks.Tasks.width())
                     let parts: Vec<Vec<Option<Vec<u8>>>> = std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<Option<Vec<u8>>> { decode_block_slice(raw_all, jobs_view, s) })
                     join_slices(move parts, jobs.len())
@@ -2338,7 +2338,7 @@ priv fn copy_live_blocks_verbatim(fd: std.os.Fd, mut w: Writer, mut cache: Cache
             let raw_all: [u8] = slab.view_of()[0..slab_len]
             let jobs_view: [VerbatimJob] = jobs.view_of()
             let verified = if jobs.len() >= 2 && (jobs.len() >= COMPRESS_PARALLEL_MIN || slab_len >= 262_144u64) {
-                provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
                     let slices = work_slices(jobs.len(), std.tasks.Tasks.width())
                     let parts: Vec<bool> = std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> bool { verify_verbatim_slice(raw_all, jobs_view, s) })
                     let all = true
@@ -2957,7 +2957,7 @@ priv fn cold_rank_obs_memo(
     }
     let out: Vec<u32> = Vec.filled<u32>(from_len, 0u32)
     let all: [u32] = out.view_of_mut()
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_for_chunks_mut<u32>(mut all, chunk, |c: u64, mut part: [u32]| -> () {
             let lo = c * chunk
             for j in 0..part.len() {
@@ -3104,7 +3104,7 @@ priv fn cold_rank_dep_chunk(
     RankDepChunk { edges: move edges, lens: move lens, unk: move unk }
 }
 
-/// Build per-slice deduplicated dependency chunks, in parallel across `PoolTasks` when `memo_deg`
+/// Build per-slice deduplicated dependency chunks, in parallel across `Tasks.Live` when `memo_deg`
 /// is populated and splits into more than one slice, else via one call to `cold_rank_dep_chunk`.
 priv fn cold_rank_dep_chunks(
     rows: [Row],
@@ -3125,7 +3125,7 @@ priv fn cold_rank_dep_chunks(
     if memo_deg.len() != 0u64 {
         let slices = cold_rank_slices(memo_deg, total_deg, workers)
         if slices.len() > 1u64 {
-            let parts: Vec<RankDepChunk> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let parts: Vec<RankDepChunk> = provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
                 std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> RankDepChunk {
                     cold_rank_dep_chunk(
                         rows, memo_row, memo_slot, memo_count, prefix, obs_dep_memo,
@@ -3300,7 +3300,7 @@ fn canonical_rows(mut rows: Vec<Row>, base: u32, map: [u32], workers: u64) {
         for item in mut all { canonical_row(mut item, base, map) }
         return
     }
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_for_chunks_mut<Row>(mut all, chunk, |_c: u64, mut part: [Row]| -> () {
             for item in mut part { canonical_row(mut item, base, map) }
         })
