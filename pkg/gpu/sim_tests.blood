@@ -558,3 +558,45 @@ test "SimDepList deduplicates accurately before, across, and past the 16-entry S
     }
     assert d.items.len() == 99u64
 }
+
+test "Sim reports format support and scoped compilation diagnostics" {
+    provide { Gpu.Sim } {
+        assert Gpu.capabilities().max_workgroup_storage_bytes == 16384u32
+        assert Gpu.capabilities().subgroup_size == 32u32
+        assert Gpu.format_features(.Rgba8Unorm).blendable
+        assert !Gpu.format_features(.R32Uint).filterable
+        assert !Gpu.format_features(.Depth32Float).storage
+        let desc = ShaderDesc { format: .Msl, label: "sky", fast_math: false }
+        let empty: Vec<u8> = []
+        let rejected = try {
+            let bad = Gpu.compile_shader_with(desc, empty)?
+            Gpu.destroy_shader(move bad)
+            false
+        } catch { e => e is .InvalidShader }
+        assert rejected
+        assert (Gpu.last_error_detail() ?? "").contains("sky")
+        let shader = Gpu.compile_shader_with(desc, [1u8])?
+        Gpu.destroy_shader(move shader)
+        assert Gpu.last_error_detail().is_none()
+    }
+}
+
+test "Sim rejects only writes to buffers in pending submissions" {
+    provide { Gpu.Sim } {
+        SimGpuTape.set_auto_complete(false)
+        let desc = BufferDesc { size: 4u64, usage: BufferUsage.from_bits(BUF_COPY_DST) }
+        let b = Gpu.create_buffer(desc)?
+        defer Gpu.destroy_buffer(move b)
+        let other = Gpu.create_buffer(desc)?
+        defer Gpu.destroy_buffer(move other)
+        let enc = Gpu.begin_encoder()?
+        let ok = try { Gpu.fill_buffer(mut enc, b, 0u64, 4u64, 1u32)?; Option<Error>.None } catch { e => Option.Some(e) }
+        let fence = Gpu.submit(move Gpu.finish(move enc)?)?
+        assert ok.is_none()
+        let bytes: [u8; 4] = [2u8; 4]
+        Gpu.write_buffer(mut other, 0u64, bytes)?
+        assert try { Gpu.write_buffer(mut b, 0u64, bytes)?; false } catch { e => e is .InvalidUsage }
+        Gpu.wait_fence(fence)?
+        Gpu.write_buffer(mut b, 0u64, bytes)?
+    }
+}

@@ -1,0 +1,95 @@
+/// Native surface presentation, external-memory interop, and ray-tracing capability contracts.
+///
+/// These services extend the core `Gpu` service for backend adapters without adding FFI or
+/// capabilities to `pkg/gpu`: handles still cross through `bridge.blood` and remain unforgeable.
+namespace gpu
+
+/// Raw platform surface handle accepted by `Swapchain.create_surface`.
+@derive(Copy, Eq, Show)
+pub enum NativeSurfaceHandle {
+    MetalLayer { ptr: u64 }
+    Win32 { hwnd: u64, hinstance: u64 }
+    Wayland { display: u64, surface: u64 }
+    Xcb { connection: u64, window: u32 }
+    VulkanSurface { handle: u64 }
+}
+
+/// Presentation mode for a configured surface.
+@derive(Copy, Eq, Show)
+pub enum PresentMode {
+    Fifo
+    Mailbox
+    Immediate
+}
+
+/// Creation and reconfiguration parameters for a presented surface.
+@derive(Copy, Eq, Show)
+pub struct SurfaceConfig {
+    pub width: u32
+    pub height: u32
+    pub format: TextureFormat
+    pub usage: TextureUsage
+    pub present_mode: PresentMode = .Fifo
+}
+
+/// Checks the acquired texture descriptor and requires a renderable color surface.
+pub fn SurfaceConfig.validate(c: SurfaceConfig) fails { Error } {
+    if c.width == 0u32 || c.height == 0u32 { fail .InvalidDesc }
+    if c.format.is_depth_stencil() { fail .InvalidDesc }
+    let known = TEX_COPY_SRC | TEX_COPY_DST | TEX_SAMPLED | TEX_STORAGE | TEX_RENDER_ATTACHMENT
+    if (c.usage.bits & (std.u32.MAX - known)) != 0u32 { fail .InvalidDesc }
+    if !c.usage.has(TEX_RENDER_ATTACHMENT) { fail .InvalidUsage }
+    let desc = TextureDesc { width: c.width, height: c.height, format: c.format, usage: c.usage }
+    desc.validate()?
+}
+
+pub service Swapchain {
+    fn create_surface(handle: NativeSurfaceHandle, config: SurfaceConfig) -> Surface fails { Error }
+    fn configure_surface(mut s: Surface, config: SurfaceConfig) fails { Error }
+    fn acquire_texture(mut s: Surface) -> Texture fails { Error }
+    fn present_texture(mut s: Surface, move t: Texture) fails { Error }
+    fn destroy_surface(move s: Surface)
+}
+
+/// Classification of an imported or exported external memory handle.
+@derive(Copy, Eq, Show)
+pub enum ExternalHandleKind {
+    IoSurface
+    IoSurfaceId
+    DmaBuf
+    OpaqueFd
+    DxgiSharedHandle
+}
+
+/// Platform-native external memory handle used to share a texture with the host compositor.
+@derive(Copy, Eq, Show)
+pub enum ExternalHandle {
+    IoSurface { ptr: u64, plane: u32 }
+    IoSurfaceId { id: u32, plane: u32 }
+    DmaBuf { fd: i32, offset: u64, stride: u32, modifier: u64 }
+    /// Vulkan OPAQUE_FD imports require the exact allocation size and memory type used at export.
+    OpaqueFd { fd: i32, size: u64, memory_type_index: u32 }
+    DxgiSharedHandle { handle: u64 }
+}
+
+/// Kind tag for an `ExternalHandle`.
+@inline
+pub fn ExternalHandle.kind(h: ExternalHandle) -> ExternalHandleKind {
+    match h {
+        .IoSurface { .. } => .IoSurface
+        .IoSurfaceId { .. } => .IoSurfaceId
+        .DmaBuf { .. } => .DmaBuf
+        .OpaqueFd { .. } => .OpaqueFd
+        .DxgiSharedHandle { .. } => .DxgiSharedHandle
+    }
+}
+
+pub service Interop {
+    fn supports_external(kind: ExternalHandleKind) -> bool
+    fn import_texture(desc: TextureDesc, handle: ExternalHandle) -> Texture fails { Error }
+    fn export_texture(t: Texture, kind: ExternalHandleKind) -> ExternalHandle fails { Error }
+}
+
+pub service RayTracing {
+    fn ray_tracing_capabilities() -> RayTracingCapabilities
+}
