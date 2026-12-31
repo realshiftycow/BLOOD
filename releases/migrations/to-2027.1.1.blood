@@ -25,5 +25,6 @@ Migration {
         .Note { symbol: "blood_core.Facet", message: "appends variant SlotRefs (bind.Pack tag 25; existing tags 0..=24 and blood.core.facet.v2 are unchanged); update exhaustive matches on blood_core.Facet", origin: .Blood }
         .Note { symbol: "http.Client", message: "adds streaming upload ops open_upload, write_body, finish_body, and abort_body (plus linear http.UploadHandle and http.Client.abort_body_quiet); base layers must implement all four ops, and wrapping layers using .. should override open_upload (and write_body/finish_body/abort_body when tracking per-request state) so uploads do not silently bypass middleware", origin: .Blood }
         .Note { symbol: "http.RequestError", message: "adds non-retryable BodyWrite { detail: str } variant; update exhaustive matches on http.RequestError", origin: .Blood }
+        .Note { symbol: "s3.sigv4.SignedHeaders", message: "adds defaulted pub wire_path: str = \"\" and pub canonical_query: str = \"\" populated by s3.sigv4.sign (both omitted from std.Show); existing literals keep compiling, update exhaustive patterns without ..", origin: .Blood }
     ]
 }
