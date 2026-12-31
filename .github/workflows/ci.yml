@@ -23,7 +23,7 @@ name: ci
 # The seed comes from the release pinned in .github/release/seed.json through
 # .github/release/seed.sh: unauthenticated curl first, checked against its SHA-256 pin.
 #
-# `stage1-build`, `compiler-tests`, `apps-check`, and `ui-preview` run on 16 vCPU / 64 GB runners; the remaining
+# `stage1-build`, `apps-check`, `ui-preview`, and 1-shard `compiler-tests` use 16 vCPU / 64 GB; the remaining
 # Linux Blood jobs run on 8 vCPU / 32 GB runners (the build peaks near 10 GB and focused tests
 # near 12.4 GB). Same-repo PRs perform restore-only exact-key lookups (no cache writes on PRs)
 # for Stage-1 and apt caches. `merge_group` restores exact-key Stage-1 only (apt stays cold);
@@ -1005,15 +1005,21 @@ jobs:
   # service-wiring regression, and the compiler and std test files the PR touches
   # (`blood-dev ci select-tests`).
   compiler-tests:
-    name: compiler-tests (Stage-1 runs PR tests, Linux)
+    name: compiler-tests (Stage-1 runs PR tests, Linux ${{ matrix.shard }}/${{ strategy.job-total }})
     needs: [scope, stage1-build]
     if: needs.scope.outputs.compiler == 'true' || needs.scope.outputs.pr_tests == 'true'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.scope.outputs.compiler == 'true' && '[0, 1, 2, 3]' || '[0]') }}
+    runs-on: ${{ needs.scope.outputs.compiler == 'true' && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404' }}
     timeout-minutes: 30
     env:
-      # Native drive e2e tests compile scratch workspaces in parallel on the 16-vCPU runner; std/**
-      # PRs pull in ~10 host-input e2e suites concurrently and can clip 120 s under CPU contention.
+      # Native drive e2e tests compile scratch workspaces in parallel; std/** PRs pull in
+      # multiple host-input e2e suites concurrently and can clip 120 s under CPU contention.
       BLOOD_TEST_TIMEOUT_MS: "240000"
+      SHARD_INDEX: ${{ matrix.shard }}
+      SHARD_TOTAL: ${{ strategy.job-total }}
     steps:
       # Keep default credentials so the pull_request base `git fetch` and `git sparse-checkout disable`
       # work when the repository is private.
@@ -1062,28 +1068,35 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t tests < <(
-            find compiler/query compiler/store_v2 compiler/dev_arm64 -type f \
-              \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' -o -path '*/tests/*.blood' \) | sort
+            {
+              find compiler/query compiler/store_v2 compiler/dev_arm64 -type f \
+                \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' -o -path '*/tests/*.blood' \)
+              printf '%s\n' compiler/drive/query_v2_tests.blood compiler/own/strict_tests.blood std/core_tests.blood
+            } | LC_ALL=C sort -u | LC_ALL=C awk -v s="$SHARD_INDEX" -v n="$SHARD_TOTAL" '(NR - 1) % n == s'
           )
-          tests+=(compiler/drive/query_v2_tests.blood compiler/own/strict_tests.blood std/core_tests.blood)
-          blood --read-only-store test "${tests[@]}"
+          echo "focused: shard ${SHARD_INDEX}/${SHARD_TOTAL} running ${#tests[@]} test file(s)"
+          if [ "${#tests[@]}" -gt 0 ]; then
+            blood --read-only-store test "${tests[@]}"
+          fi
       # The one compiler regression in skill_drift_tests.blood: std loaded into a memory
       # workspace must refuse needs {} callers of std.os services.
       - name: std service-wiring regression
-        if: needs.scope.outputs.compiler == 'true'
+        if: needs.scope.outputs.compiler == 'true' && matrix.shard == 1
         run: |
           blood --read-only-store test -k "security: needs {} callers" compiler/drive/skill_drift_tests.blood
       - name: Gate 3a — Full compiler/own/ test suite
         if: needs.scope.outputs.own_full == 'true'
         run: |
           set -euo pipefail
-          mapfile -t own_tests < <(
-            find compiler/own -type f \
-              \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' -o -path '*/tests/*.blood' \) | sort
-          )
-          [ "${#own_tests[@]}" -gt 0 ] || { echo "::error::no test files found under compiler/own/"; exit 2; }
-          echo "compiler/own: running ${#own_tests[@]} test file(s)"
-          blood --read-only-store test --all-reaching "${own_tests[@]}"
+          find compiler/own -type f \
+            \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' -o -path '*/tests/*.blood' \) \
+            | LC_ALL=C sort -u > "$RUNNER_TEMP/own-tests-all.txt"
+          [ -s "$RUNNER_TEMP/own-tests-all.txt" ] || { echo "::error::no test files found under compiler/own/"; exit 2; }
+          mapfile -t own_tests < <(LC_ALL=C awk -v s="$SHARD_INDEX" -v n="$SHARD_TOTAL" '(NR - 1) % n == s' "$RUNNER_TEMP/own-tests-all.txt")
+          echo "compiler/own: shard ${SHARD_INDEX}/${SHARD_TOTAL} running ${#own_tests[@]} test file(s)"
+          if [ "${#own_tests[@]}" -gt 0 ]; then
+            blood --read-only-store test --all-reaching "${own_tests[@]}"
+          fi
       # Build bdev and run the selector's self-tests plus live discoverability coverage ratchet
       # outside the PR-touched test step's 15-minute timeout.
       - name: Build bdev and check test-selector coverage
@@ -1093,8 +1106,10 @@ jobs:
           set -euo pipefail
           blood --read-only-store build --dev bdev.main -o "$RUNNER_TEMP/bdev"
           chmod +x "$RUNNER_TEMP/bdev"
-          blood --read-only-store test apps/bdev/ci/test_select_tests.blood
-          "$RUNNER_TEMP/bdev" ci select-tests --blood "$RUNNER_TEMP/stage1/blood" --check-coverage
+          if [ "$SHARD_INDEX" = "0" ]; then
+            blood --read-only-store test apps/bdev/ci/test_select_tests.blood
+            "$RUNNER_TEMP/bdev" ci select-tests --blood "$RUNNER_TEMP/stage1/blood" --check-coverage
+          fi
       # Every test file under compiler/, std/, and scoped pkg/ trees reached by the PR (or merge
       # group) via the compiler's reverse-dependency graph plus tools/ci-host-test-inputs.tsv,
       # minus what the steps above and other jobs already run. For pull_request, the checkout is
@@ -1145,9 +1160,14 @@ jobs:
           git diff --name-only --no-renames "$base" HEAD > "$RUNNER_TEMP/pr-all-changed.txt"
           sel_args=(--os linux --blood "$RUNNER_TEMP/stage1/blood" --max-files 150)
           if [ "$OWN_FULL" = "true" ]; then sel_args+=(--own-full-covered); fi
-          "$RUNNER_TEMP/bdev" ci select-tests "${sel_args[@]}" "$base" HEAD > "$RUNNER_TEMP/pr-tests.txt"
-          if [ ! -s "$RUNNER_TEMP/pr-tests.txt" ]; then
+          "$RUNNER_TEMP/bdev" ci select-tests "${sel_args[@]}" "$base" HEAD | LC_ALL=C sort -u > "$RUNNER_TEMP/pr-tests-all.txt"
+          if [ ! -s "$RUNNER_TEMP/pr-tests-all.txt" ]; then
             echo "No PR-touched compiler or std test files beyond the focused set."
+            exit 0
+          fi
+          LC_ALL=C awk -v s="$SHARD_INDEX" -v n="$SHARD_TOTAL" '(NR - 1) % n == s' "$RUNNER_TEMP/pr-tests-all.txt" > "$RUNNER_TEMP/pr-tests.txt"
+          echo "pr-tests: shard ${SHARD_INDEX}/${SHARD_TOTAL} selected $(wc -l < "$RUNNER_TEMP/pr-tests.txt")/$(wc -l < "$RUNNER_TEMP/pr-tests-all.txt") file(s)"
+          if [ ! -s "$RUNNER_TEMP/pr-tests.txt" ]; then
             exit 0
           fi
           cat "$RUNNER_TEMP/pr-tests.txt"
@@ -1185,7 +1205,28 @@ jobs:
                 fi
               done
               if [ "${#inferred_main_tests[@]}" -gt 0 ]; then
-                blood --read-only-store test "${inferred_main_tests[@]}"
+                rc=0
+                blood --read-only-store test "${inferred_main_tests[@]}" || rc=$?
+                if [ "$rc" -eq 2 ] && [ "$SHARD_TOTAL" -gt 1 ]; then
+                  # Sharding can isolate a live helper-only *_tests.blood file from its sibling
+                  # suite (compiler/drive/test_run/plan_tests.blood). Accept exit 2 only when this
+                  # shard reports solely "no matching tests" and the full unsharded inferred batch
+                  # lists at least one runnable test with zero refusals.
+                  shard_json=$(blood --read-only-store --json test --list "${inferred_main_tests[@]}" || true)
+                  if jq -e '.listing == true and (.choices | length) == 0 and (.refusals | length) == 1 and .refusals[0].name == "" and .refusals[0].why == "no matching tests"' <<< "$shard_json" >/dev/null; then
+                    mapfile -t all_inferred < <(
+                      grep -vxFf "$RUNNER_TEMP/pr-all-changed.txt" "$RUNNER_TEMP/pr-tests-all.txt" \
+                        | grep -vxE 'compiler/syntax/parse_repo(_support)?_tests\.blood' || true
+                    )
+                    if [ "${#all_inferred[@]}" -gt 0 ] \
+                      && full_json=$(blood --read-only-store --json test --list "${all_inferred[@]}") \
+                      && jq -e '.ok == true and .listing == true and (.refusals | length) == 0 and (.choices | length) > 0' <<< "$full_json" >/dev/null; then
+                      echo "inferred: shard ${SHARD_INDEX}/${SHARD_TOTAL} holds only helper-only test file(s); verified against full inferred batch."
+                      rc=0
+                    fi
+                  fi
+                fi
+                [ "$rc" -eq 0 ] || exit "$rc"
               fi
               if [ "${#edited_main_tests[@]}" -gt 0 ]; then
                 blood --read-only-store test --all-reaching "${edited_main_tests[@]}"
