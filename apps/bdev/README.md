@@ -31,6 +31,7 @@ blood build bdev.main -o target/bdev
 | `gen-std-sig`, `gen-errors`, `gen-guide`, `gen-packages`, `check-examples` | Generate stdlib signature, error, and package-catalog tables, stage/check guide cards, and run `skills/blood/examples/` |
 | `build-example`, `build-prof` | Build standalone `examples/` packages and Linux `LD_PRELOAD` profiling helpers in `tools/prof` |
 | `tls-audit-dump`, `tls-bogo` | Dump reproducible LLVM IR and disassembly for `std.crypto`/`pkg/tls`, and run BoringSSL's BoGo suite against the Blood TLS 1.3 shim |
+| `tls-limbo` | Fetch or reuse pinned C2SP/x509-limbo, verify SHA-256, stage/build `tools/tls-limbo`, and run it (`tools/tls-limbo/run.sh` remains until the workflow caller swap) |
 | `ui` | Run `pkg/ui` shader parity and Metal library helpers (see `bdev ui --help`) |
 
 ## Tests
