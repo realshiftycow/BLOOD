@@ -1,0 +1,26 @@
+// Migration rules for 2027.1.1 (schema_version 1).
+//
+// Struct-field additions and behavioral changes are recorded as type-keyed
+// `.Note` entries because fields are not top-level items.
+
+Migration {
+    schema_version: 1
+    to: "2027.1.1"
+    rules: [
+        .Note { symbol: "bsqlite.Access", message: "now private; pass Database.MemoryMode (.Read or .Write) to Database.open_memory", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open", message: "adds defaulted options: Database.Options = Database.Options {} (mode: Database.Mode = .Read, hash_key: Option<std.crypto.SipKey> = .None); existing single-argument calls keep compiling", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_memory", message: "now takes options: Database.MemoryOptions = Database.MemoryOptions {} (image: [u8] = [], mode: Database.MemoryMode = .Write, hash_key: Option<std.crypto.SipKey> = .None) and drops needs { std.sys.Fs }; replace open_memory(img, .Reader) with open_memory(image: img, mode: .Read) and open_memory([], .Exclusive) with open_memory()", origin: .Blood }
+        .Rename { from: "bsqlite.Database.open_memory_rw", to: "bsqlite.Database.open_memory", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_memory_rw_with_key", message: "removed; call Database.open_memory(hash_key: .Some(key))", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_memory_with_key", message: "removed; call Database.open_memory(image: img, mode: .Read | .Write, hash_key: .Some(key))", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_rw", message: "removed; call Database.open(path, mode: .Write { create_parents: true })", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_rw_trusted", message: "removed; call Database.open(path, mode: .Write { admission: .Trusted, create_parents: true })", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_rw_trusted_with_key", message: "removed; call Database.open(path, mode: .Write { admission: .Trusted, create_parents: true }, hash_key: .Some(key))", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_rw_with_key", message: "removed; call Database.open(path, mode: .Write { create_parents: true }, hash_key: .Some(key))", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_with_key", message: "removed; call Database.open(path, hash_key: .Some(key))", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_writer", message: "removed; call Database.open(path, mode: .Write { scratch: .Some(dir) }) or mode: .Write {} for the database parent (empty string .Some(\"\") now fails Error.Usage)", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_writer_trusted", message: "removed; call Database.open(path, mode: .Write { admission: .Trusted, scratch: .Some(dir) }) or omit scratch for the database parent (empty string .Some(\"\") now fails Error.Usage)", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_writer_trusted_with_key", message: "removed; call Database.open(path, mode: .Write { admission: .Trusted, scratch: .Some(dir) }, hash_key: .Some(key)) or omit scratch for the database parent (empty string .Some(\"\") now fails Error.Usage)", origin: .Blood }
+        .Note { symbol: "bsqlite.Database.open_writer_with_key", message: "removed; call Database.open(path, mode: .Write { scratch: .Some(dir) }, hash_key: .Some(key)) or omit scratch for the database parent (empty string .Some(\"\") now fails Error.Usage)", origin: .Blood }
+    ]
+}
