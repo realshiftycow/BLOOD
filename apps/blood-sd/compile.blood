@@ -183,7 +183,11 @@ priv fn has_unescaped_dollar(pat: str) -> bool {
     false
 }
 
-priv fn has_inline_neg_m(pat: str) -> bool {
+@derive(Copy)
+priv enum InlineFlagMode { Enabled, Negated }
+
+priv fn has_inline_flag(pat: str, flag: u8, mode: InlineFlagMode) -> bool {
+    let negated: bool = mode is .Negated
     let i: u64 = 0u64
     while i + 3u64 < pat.len {
         if pat.byte(i) == '\\' { i += 2u64; continue }
@@ -193,7 +197,7 @@ priv fn has_inline_neg_m(pat: str) -> bool {
             while j < pat.len && pat.byte(j) != ')' && pat.byte(j) != ':' {
                 let c: u8 = pat.byte(j)
                 if c == '-' { neg = true }
-                else if c == 'm' && neg { return true }
+                else if c == flag && neg == negated { return true }
                 else if c != 'i' && c != 'm' && c != 's' && c != 'u' && c != 'U' && c != 'x' && c != 'R' { break }
                 j += 1u64
             }
@@ -206,7 +210,7 @@ priv fn has_inline_neg_m(pat: str) -> bool {
 /// True when `pat` enables global multiline `(?m)` in its leading inline flag group(s) and never
 /// disables it (`(?-m)`), so every unescaped `$` matches before `\n` as well as EOF.
 priv fn is_global_multiline(pat: str) -> bool {
-    if has_inline_neg_m(pat) { return false }
+    if has_inline_flag(pat, 'm', .Negated) { return false }
     let i: u64 = 0u64
     let saw_m: bool = false
     while i + 2u64 < pat.len && pat.byte(i) == 40u8 && pat.byte(i + 1u64) == 63u8 {
@@ -663,9 +667,11 @@ pub fn compile_engine(find: str, raw_repl: str, fixed: bool, flags: Flags) -> En
     let has_start_anchor: bool = info.anchored_start || info.mixed_anchor || has_seq(pat, "\\A")
     let has_end_anchor: bool = has_seq(pat, "\\z") || (has_unescaped_dollar(pat) && !is_global_multiline(pat))
     let has_neg_la: bool = has_seq(pat, "(?!")
+    // Stripping only trailing '\n' exposes '\r' of "\r\n" to (?R) line anchors.
+    let has_crlf_anchor: bool = info.has_multiline && has_inline_flag(pat, 'R', .Enabled)
     let strip_nl: bool = info.has_multiline || can_match_empty
     let line_safe: bool = !info.can_match_newline && !has_start_anchor && !has_end_anchor
-        && (!strip_nl || !has_neg_la)
+        && (!strip_nl || !has_neg_la) && !has_crlf_anchor
     let span_local: bool = !has_start_anchor && !has_end_anchor && !info.has_multiline
         && !has_neg_la && !flags.whole_word && !has_seq(pat, "\\b") && !has_seq(pat, "\\B") && !has_seq(pat, "\\<") && !has_seq(pat, "\\>")
     let meta = StreamMeta { line_safe, strip_nl, can_match_empty, span_local }
