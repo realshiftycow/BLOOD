@@ -2002,10 +2002,10 @@ jobs:
           N="$RUNNER_TEMP/k2/blood-stage2"
           env BLOOD_COMPILER="$N" BLOOD_STD_STORE="$RUNNER_TEMP/k2/std-store" sh tools/query-arm64-test.sh
 
-  # Merge-base ratchet diff (std-silent-clone and lint, shadow mode by default; exit 2 errors
-  # still fail). Reuses `blood-stage1` so `lint` runs this commit's compiler on both HEAD and BASE
-  # without rebuilding Stage 1 or adding cache usage. Intentionally outside `ci-merge-gate.needs`
-  # so it stays non-required while in shadow mode.
+  # Merge-base ratchet diff (lint enforces its allowlisted rules while keeping all other rules in
+  # shadow mode; std-silent-clone stays in shadow mode; exit 2 errors still fail). Reuses
+  # `blood-stage1` so `lint` runs this commit's compiler on both HEAD and BASE without rebuilding
+  # Stage 1 or adding cache usage. Gated by `ci-merge-gate` when `scope.outputs.ratchet_diff=true`.
   ratchet-diff:
     name: ratchet-diff
     needs: [scope, stage1-build]
@@ -2027,7 +2027,7 @@ jobs:
   # list is untrustworthy. Also runs on `merge_group` events for GitHub Merge Queue.
   ci-merge-gate:
     name: ci-merge-gate
-    needs: [check, scope, stage1-build, apps-check, compiler-build, compiler-tests, clean-room, seed-load-check, k2-stage2, skill-drift, ui-preview, everyday-bench, install-test-macos]
+    needs: [check, scope, stage1-build, apps-check, compiler-build, compiler-tests, clean-room, seed-load-check, k2-stage2, skill-drift, ui-preview, everyday-bench, install-test-macos, ratchet-diff]
     if: always() && github.repository == 'anomalyco/blood' && ((github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group')
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
@@ -2059,9 +2059,10 @@ jobs:
           UI_PREVIEW_RESULT: ${{ needs.ui-preview.result }}
           EVERYDAY_BENCH_RESULT: ${{ needs.everyday-bench.result }}
           INSTALL_TEST_MACOS_RESULT: ${{ needs.install-test-macos.result }}
+          RATCHET_DIFF_RESULT: ${{ needs.ratchet-diff.result }}
         run: |
           set -eu
-          echo "check=$CHECK_RESULT scope=$SCOPE_RESULT stage1-build=$STAGE1_BUILD_RESULT compiler=$COMPILER workspace-pkg=$WORKSPACE_PKG pr-tests=$PR_TESTS skill-drift=$SKILL_DRIFT ui-preview=$UI_PREVIEW everyday-bench=$EVERYDAY_BENCH install-test=$INSTALL_TEST clean-room=$CLEAN_ROOM seed-check=$SEED_CHECK own-full=$OWN_FULL api-diff=$API_DIFF ratchet-diff=$RATCHET_DIFF apps-check=$APPS_CHECK_RESULT compiler-build=$COMPILER_BUILD_RESULT compiler-tests=$COMPILER_TESTS_RESULT clean-room-result=$CLEAN_ROOM_RESULT seed-load-check-result=$SEED_LOAD_CHECK_RESULT k2-stage2=$K2_STAGE2_RESULT skill-drift-result=$SKILL_DRIFT_RESULT ui-preview-result=$UI_PREVIEW_RESULT everyday-bench-result=$EVERYDAY_BENCH_RESULT install-test-macos=$INSTALL_TEST_MACOS_RESULT"
+          echo "check=$CHECK_RESULT scope=$SCOPE_RESULT stage1-build=$STAGE1_BUILD_RESULT compiler=$COMPILER workspace-pkg=$WORKSPACE_PKG pr-tests=$PR_TESTS skill-drift=$SKILL_DRIFT ui-preview=$UI_PREVIEW everyday-bench=$EVERYDAY_BENCH install-test=$INSTALL_TEST clean-room=$CLEAN_ROOM seed-check=$SEED_CHECK own-full=$OWN_FULL api-diff=$API_DIFF ratchet-diff=$RATCHET_DIFF apps-check=$APPS_CHECK_RESULT compiler-build=$COMPILER_BUILD_RESULT compiler-tests=$COMPILER_TESTS_RESULT clean-room-result=$CLEAN_ROOM_RESULT seed-load-check-result=$SEED_LOAD_CHECK_RESULT k2-stage2=$K2_STAGE2_RESULT skill-drift-result=$SKILL_DRIFT_RESULT ui-preview-result=$UI_PREVIEW_RESULT everyday-bench-result=$EVERYDAY_BENCH_RESULT install-test-macos=$INSTALL_TEST_MACOS_RESULT ratchet-diff-result=$RATCHET_DIFF_RESULT"
           fail=0
           if [ "$CHECK_RESULT" != "success" ]; then
             echo "::error::check must succeed (got: $CHECK_RESULT)"
@@ -2195,6 +2196,15 @@ jobs:
             fi
           elif [ "$INSTALL_TEST_MACOS_RESULT" != "success" ] && [ "$INSTALL_TEST_MACOS_RESULT" != "skipped" ]; then
             echo "::error::install-test-macos must succeed or be skipped when out of scope (got: $INSTALL_TEST_MACOS_RESULT)"
+            fail=1
+          fi
+          if [ "$RATCHET_DIFF" = "true" ]; then
+            if [ "$RATCHET_DIFF_RESULT" != "success" ]; then
+              echo "::error::ratchet-diff must succeed when scope.outputs.ratchet_diff=true (got: $RATCHET_DIFF_RESULT)"
+              fail=1
+            fi
+          elif [ "$RATCHET_DIFF_RESULT" != "success" ] && [ "$RATCHET_DIFF_RESULT" != "skipped" ]; then
+            echo "::error::ratchet-diff must succeed or be skipped when out of scope (got: $RATCHET_DIFF_RESULT)"
             fail=1
           fi
           exit "$fail"
