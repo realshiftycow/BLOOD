@@ -499,3 +499,26 @@ test "Ffi.links merges additively in written order with libs keep-last and reval
         assert stale
     }
 }
+
+test "pkg_source_symbol_split gates defaulted extern, @c_symbol, and bare @export items" {
+    let src = std.text.join([
+        "namespace app",
+        "pub trait export {}",
+        "@export pub struct Record { pub x: u32 }",
+        "pub service Local { @export fn op() }",
+        "impl Local for u64 { @export fn op(x: Self) -> Self { x } }",
+        "extern service Ext {",
+        "    fn ext_fn(x: i32) -> i32",
+        "    fn ext_alias() = \"c_alias\"",
+        "    @c_symbol fn ext_addr() -> u64",
+        "}",
+        "@export pub fn exp_fn() -> i32 { 1 }",
+        "@export pub const EXP_CONST: u32 = 2",
+        "@export(\"explicit_cb\") pub fn renamed() -> i32 { 3 }",
+        "@c_fn pub fn ignored_bare_cfn() -> i32 { 4 }",
+        "",
+    ], "\n")
+    let (all, exports) = pkg_source_symbol_split(src, "app.blood")?
+    assert all == ["exp_fn", "explicit_cb", "ext_fn", "c_alias", "ext_addr"]
+    assert exports == ["exp_fn", "explicit_cb"]
+}

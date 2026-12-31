@@ -44,24 +44,25 @@ blood rewrite RULES.blood [--from A.B.C] [--apply] # Migration file
 ```
 
 - `--to`/`--pass`/`RULES.blood`: POSIX live fs (Windows exits 2); repeatable rel `--in DIR`; `--json` ok. `--list` rejects other flags.
-- `--to` composes all bundled `to-*.blood` in `(from, to]`, stops at a `bridge`, and bumps root-manifest `toolchain:` unless `--in`. It reads only `toolchain:`: pass `--from` if unpinned or pre-bumped (also `RULES.blood` with `from_before`). For trusted pins below `0.0.28`, prefix `BLOOD_TOOLCHAIN=local`.
-- Syntax-only `--pass`/`RULES.blood` commit per file; planned runs (`leading-dot`, manifest passes) and `--to` commit as one batch.
-- `--apply` needs a clean Git tree (incl. `package.lock`, untracked; commit it or pass `--allow-dirty`; 1 untracked `RULES.blood` ok).
+- `--to` composes bundled `to-*.blood` in `(from, to]`, stops at `bridge`, bumps root-manifest `toolchain:` unless `--in`. Reads only `toolchain:`: pass `--from` if unpinned/pre-bumped (also `RULES.blood` with `from_before`). Trusted pins < `0.0.28`: prefix `BLOOD_TOOLCHAIN=local`.
+- Syntax-only `--pass`/`RULES.blood` commit per file; planned runs (`leading-dot`, manifest passes) and `--to` commit as 1 batch.
+- `--apply` needs clean Git tree (incl. `package.lock`, untracked; commit or `--allow-dirty`; 1 untracked `RULES.blood` ok).
 
 Idempotent passes:
 
 | Pass | Rewrites |
 |---|---|
 | `namespace-semicolon` | Strips trailing `;` on `namespace` |
-| `explicit-visibility` | Adds `pub` to bare top-level items (not `test`/`impl`) and bare struct fields |
+| `explicit-visibility` | Adds `pub` to bare top-level items (not `test`/`impl`) and struct fields |
 | `bare-match-variant` | Drops empty `{}`/`{ .. }` on `.V` in `match`, `is`, `let ... else` |
 | `leading-dot` | `E.V` to `.V` where type-check stays clean (batch) |
 | `callable-type` | Pipe closure types to `A -> R`; drops extra 1-param parens |
 | `attribute-syntax` | `=`-keyed attr args to `:`; drops empty `@attr()` parens |
 | `drop-batches` | Drops default-equivalent `batches:` in `package.blood` (else refuses; batch) |
 | `ffi-links` | `Ffi` OS keys to `links` (batch) |
+| `default-ffi-symbol` | Drops matching FFI `= "sym"`/`("sym")` |
 
-`strip-priv` is disabled (reserved, idempotent; not in `--list`, exits 2).
+`strip-priv` disabled (reserved, idempotent; not in `--list`, exits 2).
 
 `Migration` (`schema_version: 1`; opt `to`, `bridge`, `.Pass.from_before`, `origin`: `.Std`/`.Blood`/`.Workspace`/`.Git`):
 
@@ -74,7 +75,7 @@ Migration { rules: [
 ] }
 ```
 
-- Order: manifest `.Pass` (`drop-batches`, `ffi-links`), `.Rename`/`.Note`, `.Replace` (typed, exact live `pub` paths; before bumping), `leading-dot`, syntax `.Pass`. `--to` overlays removed externals for `.Rename`/`.Note` only, isolates `.Replace`, holds pin if deferred, skipped, or unbound (`std`, present pkg, bare).
+- Order: manifest `.Pass` (`drop-batches`, `ffi-links`), `.Rename`/`.Note`, `.Replace` (typed, exact live `pub` paths; pre-bump), `leading-dot`, syntax `.Pass`. `--to` overlays removed externals for `.Rename`/`.Note` only, isolates `.Replace`, holds pin if deferred/skipped/unbound (`std`, present pkg, bare).
 - `.Rename` re-stages (blocked: exit 1); skips `x.method()` (blocks unpaired local moves; notes external/merge; paired ok).
 
 ## 5. `blood lint --fix` and verify

@@ -511,8 +511,8 @@ pub fn pkg_source_symbol_split(source: str, path: str) -> (Vec<str>, Vec<str>) f
     let tree = try { blood.parse(source)? } catch {
         blood.Rejected { diags } => fail WorkspaceFault.Malformed { path: path.clone(), at: "ffi.symbols cannot be checked: the parser refuses this source${pkg_parse_where(source, diags)}" }
     }
-    for it in tree.items { pkg_item_symbols(mut out, mut exports, tree, it) }
-    for it in tree.members { pkg_item_symbols(mut out, mut exports, tree, it) }
+    for it in tree.items { pkg_item_symbols(mut out, mut exports, tree, it, true) }
+    for it in tree.members { pkg_item_symbols(mut out, mut exports, tree, it, false) }
     (out, exports)
 }
 
@@ -525,12 +525,27 @@ priv fn pkg_parse_where(source: str, diags: Vec<blood.Diag>) -> str {
     " ($code at ${at.line}:${at.col})"
 }
 
-priv fn pkg_item_symbols(mut out: Vec<str>, mut exports: Vec<str>, tree: blood.Surface, it: blood.SurfaceItem) {
+priv fn pkg_item_symbols(
+    mut out: Vec<str>,
+    mut exports: Vec<str>,
+    tree: blood.Surface,
+    it: blood.SurfaceItem,
+    top_level: bool,
+) {
     if it.extern_binding is Option.Some(sym) { out.push(pkg_binding_symbol(sym.name)) }
     // An `@export` const names a header `#define`, never a linked C symbol.
     if it.kind is blood.SurfaceItemKind.Const { return }
     for a in it.attrs {
-        if !pkg_is_export_attr(a.path) || a.args.len() == 0 { continue }
+        if !pkg_is_export_attr(a.path) { continue }
+        if a.args.len() == 0 {
+            if top_level && it.kind is blood.SurfaceItemKind.Fn && a.path == "export"
+                && it.name.len() > 0
+            {
+                exports.push(it.name.clone())
+                out.push(it.name.clone())
+            }
+            continue
+        }
         let idx = a.args[0].value.index()
         if idx >= tree.exprs.len() { continue }
         let e = tree.exprs[idx]
