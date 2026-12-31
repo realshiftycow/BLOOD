@@ -143,6 +143,12 @@ pub struct http.WsClientConfig {
     pub auto_pong: bool = true,
 }
 
+@derive(Copy)
+priv enum WsRole {
+    Client,
+    Server,
+}
+
 @derive(std.Eq, std.Show, Copy)
 priv enum WsDataKind {
     Text,
@@ -167,6 +173,7 @@ priv const WS_FLAG_CLOSE_MASK: u8 = 0x06u8
 priv const WS_FLAG_WIDE_LIMITS: u8 = 0x08u8
 priv const WS_FLAG_HAS_PONG: u8 = 0x10u8
 priv const WS_FLAG_HAS_ASSEMBLY: u8 = 0x20u8
+priv const WS_FLAG_SERVER: u8 = 0x40
 
 /// Cold per-connection state held out-of-line in `WsClient.cold` (at most 1 entry) and
 /// dropped once `Open` and idle with `u32`-bounded limits.
@@ -228,11 +235,22 @@ priv fn ws_compact_vec(mut buf: Vec<u8>, at: u64) -> u32 {
     at.to_u32()
 }
 
-priv fn ws_encode_into_vec(mut out: Vec<u8>, fin: bool, opcode: u8, payload: [u8], mask: Option<[u8; 4]>) {
-    let tmp: Vec<u8> = std.mem.replace(mut out, [])
+priv fn WsClient.role(c: WsClient) -> WsRole {
+    if (c.flags & WS_FLAG_SERVER) != 0 { .Server } else { .Client }
+}
+
+priv fn WsClient.frame_mask(c: WsClient, key: [u8; 4]) -> Option<[u8; 4]> {
+    match c.role() {
+        .Client => .Some(key),
+        .Server => .None,
+    }
+}
+
+priv fn WsClient.queue_frame(mut c: WsClient, opcode: u8, payload: [u8], key: [u8; 4]) {
+    let tmp: Vec<u8> = std.mem.replace(mut c.tx, [])
     let buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move tmp)
-    http.ws_encode_frame_into(mut buf, fin, opcode, payload, mask)
-    out = std.bytes.Bytes.into_vec(move buf)
+    http.ws_encode_frame_into(mut buf, true, opcode, payload, c.frame_mask(key))
+    c.tx = buf.into_vec()
 }
 
 priv fn ws_is_reserved_header(name: str) -> bool {
@@ -296,26 +314,6 @@ priv fn ws_validate_close_parts(code: u16, reason: str) fails { WsError } {
     let rlen: u64 = reason.len()
     if rlen > WS_MAX_CONTROL_BYTES - 2u64 {
         fail WsError.ControlTooLarge { len: 2u64 + rlen }
-    }
-}
-
-priv fn ws_queue_close_frame(mut tx: std.bytes.Bytes, close: WsClose, mask: [u8; 4]) fails { WsError } {
-    match close {
-        WsClose.NoStatus => {
-            http.ws_encode_frame_into(mut tx, true, WS_OPCODE_CLOSE, b"", Option.Some(mask))
-        },
-        WsClose.Status { code, reason } => {
-            ws_validate_close_parts(code, reason)?
-            if reason.len() == 0u64 {
-                let payload: [u8; 2] = [(code >> 8u16).to_u8(), code.to_u8()]
-                http.ws_encode_frame_into(mut tx, true, WS_OPCODE_CLOSE, payload, Option.Some(mask))
-            } else {
-                let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + reason.len())
-                payload.push_u16_be(code)
-                payload.push_str(reason)
-                http.ws_encode_frame_into(mut tx, true, WS_OPCODE_CLOSE, payload.view_of(), Option.Some(mask))
-            }
-        },
     }
 }
 
@@ -397,11 +395,10 @@ priv fn ws_validate_upgrade_headers(
     negotiated
 }
 
-/// Inspects the leading frame header before `ws_decode_frame` so server-masked frames,
-/// fragmented or oversized control frames, and data frames exceeding `max_frame_bytes`
-/// (even when `max_frame_bytes < 125`) fail immediately with their exact `WsError` variants.
-/// Returns `true` when `ws_decode_frame` may proceed, or `false` when more bytes are needed.
-priv fn ws_preflight_server_frame(avail: [u8], max_frame_bytes: u64) -> bool fails { WsError } {
+/// Check the peer's mask and limits as soon as the header is available, before buffering
+/// the payload. Control frames have their own limit even when the data limit is smaller.
+priv fn ws_preflight_frame(role: WsRole, avail: [u8], max_frame_bytes: u64) -> bool
+    fails { WsError } {
     if avail.len() < 2u64 { return false }
     let b0: u8 = avail[0]
     let b1: u8 = avail[1]
@@ -411,8 +408,11 @@ priv fn ws_preflight_server_frame(avail: [u8], max_frame_bytes: u64) -> bool fai
     if opcode > 0x0au8 || (opcode >= 0x03u8 && opcode <= 0x07u8) {
         fail WsError.MalformedFrame
     }
-    // RFC 6455 §5.1: a server MUST NOT mask any frames sent to the client.
-    if (b1 & 0x80u8) != 0u8 { fail WsError.MaskedServerFrame }
+    let masked = (b1 & 0x80) != 0
+    match role {
+        .Client => if masked { fail .MaskedServerFrame },
+        .Server => if !masked { fail .MalformedFrame },
+    }
     let len7: u8 = b1 & 0x7fu8
     if opcode >= 0x08u8 {
         if !fin { fail WsError.FragmentedControl }
@@ -453,39 +453,33 @@ priv fn ws_violation_close_code(err: WsError) -> u16 {
     }
 }
 
-/// Refines `WsDecoded.Malformed` (after `ws_preflight_server_frame` succeeded) to distinguish
-/// invalid UTF-8 in an unfragmented Text frame or Close reason from structural framing errors.
+/// After preflight, the codec rejects a final Text frame only for a bad extended length
+/// or invalid UTF-8. A rejected Close can also have an invalid status. Inspect just the
+/// status, since the codec already checked the unmasked text and discarded the payload.
 priv fn ws_classify_malformed(avail: [u8]) -> WsError {
-    if avail.len() < 2u64 { return WsError.MalformedFrame }
-    let b0: u8 = avail[0]
-    let fin: bool = (b0 & 0x80u8) != 0u8
-    let opcode: u8 = b0 & 0x0fu8
-    let len7: u8 = avail[1] & 0x7fu8
-    if opcode == WS_OPCODE_TEXT && fin {
-        let (hdr, plen, ok): (u64, u64, bool) = if len7 < 126u8 {
-            (2u64, len7.to_u64(), true)
-        } else if len7 == 126u8 && avail.len() >= 4u64 {
-            let p: u64 = (avail[2].to_u64() << 8u64) | avail[3].to_u64()
-            (4u64, p, p >= 126u64)
-        } else if len7 == 127u8 && avail.len() >= 10u64 {
-            let p: u64 = ws_read_u64_be(avail, 2u64)
-            (10u64, p, (p >> 63u64) == 0u64 && p > 0xffffu64)
-        } else {
-            (0u64, 0u64, false)
-        }
-        if ok && plen <= avail.len() - hdr && !std.bytes.is_valid_utf8(avail[hdr..hdr + plen]) {
-            return WsError.InvalidUtf8
-        }
-    } else if opcode == WS_OPCODE_CLOSE && len7 >= 2u8 && len7 <= 125u8 {
-        let plen: u64 = len7.to_u64()
-        if plen <= avail.len() - 2u64 {
-            let code: u16 = (avail[2].to_u16() << 8u16) | avail[3].to_u16()
-            if WsClose.is_valid_send_code(code) && !std.bytes.is_valid_utf8(avail[4u64..2u64 + plen]) {
-                return WsError.InvalidUtf8
+    if avail.len() < 2 { return .MalformedFrame }
+    let len = avail[1] & 0x7f
+    if avail[0] == 0x81 {
+        if len == 126 {
+            if avail.len() < 4 || std.bytes.load_u16_be(avail, 2) < 126 {
+                return .MalformedFrame
             }
+        } else if len == 127 {
+            if avail.len() < 10 { return .MalformedFrame }
+            let size = ws_read_u64_be(avail, 2)
+            if size <= 0xffff || (size >> 63) != 0 { return .MalformedFrame }
         }
+        return .InvalidUtf8
     }
-    WsError.MalformedFrame
+    if avail[0] == 0x88 && len > 2 && len <= 125 {
+        let masked = (avail[1] & 0x80) != 0
+        let at: u64 = if masked { 6 } else { 2 }
+        if avail.len() < at + len.to_u64() { return .MalformedFrame }
+        let code = std.bytes.load_u16_be(avail, at)
+        if masked { code = code ^ std.bytes.load_u16_be(avail, 2) }
+        if WsClose.is_valid_send_code(code) { return .InvalidUtf8 }
+    }
+    .MalformedFrame
 }
 
 priv fn ws_finish_message(kind: WsDataKind, move buf: Vec<u8>) -> WsMessage fails { WsError } {
@@ -648,35 +642,40 @@ pub fn WsClient.connect_into(
         scratch.push_str("\r\n")
     }
     scratch.push_str("\r\n")
-    let wide: bool = config.max_frame_bytes > std.u32.MAX_U64
-        || config.max_message_bytes > std.u32.MAX_U64
-        || config.max_header_bytes > std.u32.MAX_U64
-    let flags: u8 = (if config.auto_pong { WS_FLAG_AUTO_PONG } else { 0u8 })
-        | (if wide { WS_FLAG_WIDE_LIMITS } else { 0u8 })
-    let cold: Vec<WsCold> = Vec.with_capacity(1u64)
-    cold.push(WsCold {
-        offered_protocol: offered,
-        assembly: WsAssembly.Idle,
-        pending_pong: Option.None,
-        head_scan: 0u64,
-        max_frame: if wide { config.max_frame_bytes } else { 0u64 },
-        max_message: if wide { config.max_message_bytes } else { 0u64 },
-        max_header: if wide { config.max_header_bytes } else { 0u64 },
-        expected_accept,
-    })
-    WsClient {
-        rx: [],
-        tx: [],
-        cold,
-        max_frame: if wide { 0u32 } else { config.max_frame_bytes.to_u32() },
-        max_message: if wide { 0u32 } else { config.max_message_bytes.to_u32() },
-        max_header: if wide { 0u32 } else { config.max_header_bytes.to_u32() },
-        rx_at: 0u32,
-        tx_at: 0u32,
-        pending_close_code: 0u16,
-        phase: WS_PHASE_HANDSHAKING,
-        flags,
+    let c = ws_engine(.Client, config)
+    c.cold[0].offered_protocol = move offered
+    c.cold[0].expected_accept = expected_accept
+    c
+}
+
+/// Clients start with a pending handshake. Servers enter after the upgrade is accepted.
+priv fn ws_engine(role: WsRole, config: WsClientConfig) -> WsClient {
+    let c = WsClient.closed()
+    match role {
+        .Client => {
+            c.phase = WS_PHASE_HANDSHAKING
+            c.ensure_cold()
+        },
+        .Server => {
+            c.phase = WS_PHASE_OPEN
+            c.flags = WS_FLAG_SERVER
+        },
     }
+    if config.auto_pong { c.flags = c.flags | WS_FLAG_AUTO_PONG }
+    if config.max_frame_bytes > std.u32.MAX_U64
+        || config.max_message_bytes > std.u32.MAX_U64
+        || config.max_header_bytes > std.u32.MAX_U64 {
+        c.flags = c.flags | WS_FLAG_WIDE_LIMITS
+        c.ensure_cold()
+        c.cold[0].max_frame = config.max_frame_bytes
+        c.cold[0].max_message = config.max_message_bytes
+        c.cold[0].max_header = config.max_header_bytes
+    } else {
+        c.max_frame = config.max_frame_bytes.to_u32()
+        c.max_message = config.max_message_bytes.to_u32()
+        c.max_header = config.max_header_bytes.to_u32()
+    }
+    c
 }
 
 /// Starts a new RFC 6455 client handshake and writes the HTTP/1.1 `GET` upgrade request into
@@ -760,14 +759,14 @@ pub fn WsClient.encode_next_reply(mut c: WsClient, mask: [u8; 4]) -> bool {
         c.flags = c.flags & (0xffu8 ^ WS_FLAG_HAS_PONG)
         c.maybe_drop_cold()
         if move pong is .Some(payload) {
-            ws_encode_into_vec(mut c.tx, true, WS_OPCODE_PONG, payload.view_of(), Option.Some(mask))
+            c.queue_frame(WS_OPCODE_PONG, payload.view_of(), mask)
             return true
         }
     }
     let close_flag: u8 = c.flags & WS_FLAG_CLOSE_MASK
     if close_flag == WS_FLAG_CLOSE_NO_STATUS {
         c.flags = c.flags & (0xffu8 ^ WS_FLAG_CLOSE_MASK)
-        ws_encode_into_vec(mut c.tx, true, WS_OPCODE_CLOSE, b"", Option.Some(mask))
+        c.queue_frame(WS_OPCODE_CLOSE, b"", mask)
         return true
     }
     if close_flag == WS_FLAG_CLOSE_CODE {
@@ -775,7 +774,7 @@ pub fn WsClient.encode_next_reply(mut c: WsClient, mask: [u8; 4]) -> bool {
         c.flags = c.flags & (0xffu8 ^ WS_FLAG_CLOSE_MASK)
         c.pending_close_code = 0u16
         let payload: [u8; 2] = [(code >> 8u16).to_u8(), code.to_u8()]
-        ws_encode_into_vec(mut c.tx, true, WS_OPCODE_CLOSE, payload, Option.Some(mask))
+        c.queue_frame(WS_OPCODE_CLOSE, payload, mask)
         return true
     }
     false
@@ -821,7 +820,8 @@ priv fn WsClient.clear_pending_pong(mut c: WsClient) {
 
 priv fn WsClient.abort_closed(mut c: WsClient) {
     c.phase = WS_PHASE_CLOSED
-    c.flags = c.flags & (WS_FLAG_AUTO_PONG | WS_FLAG_CLOSE_MASK | WS_FLAG_HAS_PONG)
+    // Queued replies still use this endpoint's masking rule after the phase changes.
+    c.flags = c.flags & (WS_FLAG_SERVER | WS_FLAG_AUTO_PONG | WS_FLAG_CLOSE_MASK | WS_FLAG_HAS_PONG)
     if c.cold.len() > 0u64 {
         c.cold[0].offered_protocol = Option.None
         c.cold[0].assembly = WsAssembly.Idle
@@ -949,7 +949,8 @@ priv fn WsClient.step_frame_slice(
     let b1: u8 = avail[1]
     // Fast path for unfragmented, unmasked Text frames when no fragmented message is active:
     // validate UTF-8 once and copy directly into `str` (hitting 23 B SSO without a Vec<u8>).
-    if b0 == 0x81u8 && (b1 & 0x80u8) == 0u8 && (c.flags & WS_FLAG_HAS_ASSEMBLY) == 0u8 {
+    let role = c.role()
+    if role is .Client && b0 == 0x81 && (b1 & 0x80) == 0 && (c.flags & WS_FLAG_HAS_ASSEMBLY) == 0 {
         let len7: u8 = b1 & 0x7fu8
         let hdr: u64 = 2u64
         let plen: u64 = if len7 < 126u8 {
@@ -1000,7 +1001,7 @@ priv fn WsClient.step_frame_slice(
         return (WsStep.Continue, hdr + plen)
     }
 
-    let ready: bool = try { ws_preflight_server_frame(avail, max_frame)? } catch {
+    let ready = ws_preflight_frame(role, avail, max_frame) catch {
         err => {
             let code: u16 = ws_violation_close_code(err)
             c.fail_protocol(is_open, code)
@@ -1026,10 +1027,6 @@ priv fn WsClient.step_frame_slice(
             fail err
         },
         WsDecoded.Frame { frame, consumed } => (frame, consumed),
-    }
-    if frame.masked {
-        c.fail_protocol(is_open, WS_CLOSE_PROTOCOL_ERROR)
-        fail WsError.MaskedServerFrame
     }
     let WsFrame { fin, opcode, payload, masked: _ } = move frame
     if opcode == WS_OPCODE_PING {
@@ -1186,19 +1183,19 @@ pub fn WsClient.send_text_into(
     mut scratch: std.bytes.Bytes,
 ) fails { WsError } {
     if c.phase != WS_PHASE_OPEN { fail WsError.InvalidState }
-    http.ws_encode_frame_into(mut scratch, true, WS_OPCODE_TEXT, text, Option.Some(mask))
+    http.ws_encode_frame_into(mut scratch, true, WS_OPCODE_TEXT, text, c.frame_mask(mask))
 }
 
 /// Queues a masked Text frame containing `text`. Fails `InvalidState` unless `Open`.
 pub fn WsClient.send_text(mut c: WsClient, text: str, mask: [u8; 4]) fails { WsError } {
     if c.phase != WS_PHASE_OPEN { fail WsError.InvalidState }
-    ws_encode_into_vec(mut c.tx, true, WS_OPCODE_TEXT, text, Option.Some(mask))
+    c.queue_frame(WS_OPCODE_TEXT, text, mask)
 }
 
 /// Queues a masked Binary frame containing `data`. Fails `InvalidState` unless `Open`.
 pub fn WsClient.send_binary(mut c: WsClient, data: [u8], mask: [u8; 4]) fails { WsError } {
     if c.phase != WS_PHASE_OPEN { fail WsError.InvalidState }
-    ws_encode_into_vec(mut c.tx, true, WS_OPCODE_BINARY, data, Option.Some(mask))
+    c.queue_frame(WS_OPCODE_BINARY, data, mask)
 }
 
 /// Queues a masked Ping control frame (`data.len() <= 125`). Fails `InvalidState` unless `Open`.
@@ -1207,7 +1204,7 @@ pub fn WsClient.send_ping(mut c: WsClient, data: [u8], mask: [u8; 4]) fails { Ws
     if data.len() > WS_MAX_CONTROL_BYTES {
         fail WsError.ControlTooLarge { len: data.len() }
     }
-    ws_encode_into_vec(mut c.tx, true, WS_OPCODE_PING, data, Option.Some(mask))
+    c.queue_frame(WS_OPCODE_PING, data, mask)
 }
 
 /// Queues a masked Pong control frame (`data.len() <= 125`). Allowed while `Open` or
@@ -1217,7 +1214,7 @@ pub fn WsClient.send_pong(mut c: WsClient, data: [u8], mask: [u8; 4]) fails { Ws
     if data.len() > WS_MAX_CONTROL_BYTES {
         fail WsError.ControlTooLarge { len: data.len() }
     }
-    ws_encode_into_vec(mut c.tx, true, WS_OPCODE_PONG, data, Option.Some(mask))
+    c.queue_frame(WS_OPCODE_PONG, data, mask)
 }
 
 /// Initiates the RFC 6455 closing handshake by appending a masked Close frame into `scratch`
@@ -1234,7 +1231,16 @@ pub fn WsClient.close_into(
     mut scratch: std.bytes.Bytes,
 ) fails { WsError } {
     if c.phase != WS_PHASE_OPEN { fail WsError.InvalidState }
-    ws_queue_close_frame(mut scratch, close, mask)?
+    let payload: [u8; 125] = [0; 125]
+    let n: u64 = match close {
+        .NoStatus => 0,
+        .Status { code, reason } => {
+            ws_validate_close_parts(code, reason)?
+            std.bytes.store_u16_be_slice(mut payload, 0, code)
+            2 + std.slice.copy_bytes(mut payload[2..], reason)
+        },
+    }
+    http.ws_encode_frame_into(mut scratch, true, WS_OPCODE_CLOSE, payload[..n], c.frame_mask(mask))
     c.phase = WS_PHASE_CLOSING
 }
 
@@ -1242,20 +1248,11 @@ pub fn WsClient.close_into(
 /// `Open` to `Closing`. Fails `InvalidState` unless `Open`, `MalformedFrame` for invalid close
 /// codes, or `ControlTooLarge` when `2 + reason.len() > 125`.
 pub fn WsClient.close(mut c: WsClient, close: WsClose, mask: [u8; 4]) fails { WsError } {
-    if c.phase != WS_PHASE_OPEN { fail WsError.InvalidState }
     let tmp: Vec<u8> = std.mem.replace(mut c.tx, [])
     let buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move tmp)
-    let res: Result<(), WsError> = try {
-        ws_queue_close_frame(mut buf, close, mask)?
-        Result<(), WsError>.Ok(())
-    } catch {
-        err => Result<(), WsError>.Err(err),
-    }
+    let res: Result<(), WsError> = try c.close_into(close, mask, mut buf)
     c.tx = std.bytes.Bytes.into_vec(move buf)
-    match res {
-        .Ok(()) => { c.phase = WS_PHASE_CLOSING },
-        .Err(err) => fail err,
-    }
+    if res is .Err(err) { fail err }
 }
 
 /// Notifies `c` that the underlying transport reached EOF without a peer Close frame,

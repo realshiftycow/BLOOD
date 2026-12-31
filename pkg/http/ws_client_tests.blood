@@ -412,6 +412,94 @@ test "rejects malformed and non-compliant upgrade responses" {
     assert evs.len() == 2u64
 }
 
+test "the WebSocket server reads masked messages and replies without a mask" {
+    let server = ws_engine(.Server, WsClientConfig {})
+    assert server.phase() is .Open
+    let client = test_ws_open_client(WsClientConfig {})?
+    client.send_text("hello", TEST_WS_MASK)?
+    client.send_binary(b"\x00\xff", TEST_WS_MASK_A)?
+    client.send_ping(b"ok", TEST_WS_MASK_B)?
+    client.close(WsClose.try_new(1001, "bye")?, TEST_WS_MASK_C)?
+
+    let events: Vec<WsEvent> = []
+    let wire = client.tx_view()
+    assert wire.len() >= 4
+    server.receive(wire[..4], mut events)?
+    assert events.len() == 0
+    server.receive(wire[4..], mut events)?
+    assert events.len() == 4
+    assert events[0] == .Message(.Text("hello"))
+    assert events[1] == .Message(.Binary([0, 255]))
+    assert events[2] == .Ping([111, 107])
+    assert events[3] == .Closed(.Clean(.Status { code: 1001, reason: "bye" }))
+    assert server.phase() is .Closed
+    assert test_ws_encode_all_replies(mut server, 17) == 2
+    assert std.bytes.eq(server.tx_view(), b"\x8a\x02ok\x88\x02\x03\xe9")
+
+    events.clear()
+    client.receive(server.tx_view(), mut events)?
+    assert events.len() == 2
+    assert events[0] == .Pong([111, 107])
+    assert events[1] == .Closed(.Clean(.Status { code: 1001, reason: "" }))
+    assert !client.has_pending_reply()
+}
+
+test "the WebSocket server unmasks each fragment before validating text" {
+    let server = ws_engine(.Server, WsClientConfig { max_frame_bytes: 1, max_message_bytes: 2 })
+    let wire = http.ws_encode_frame(false, WS_OPCODE_TEXT, b"\xc3", .Some(TEST_WS_MASK_A))
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_PING, b"hi", .Some(TEST_WS_MASK_B))
+    http.ws_encode_frame_into(mut wire, true, WS_OPCODE_CONTINUATION, b"\xa9", .Some(TEST_WS_MASK))
+    let events: Vec<WsEvent> = []
+    server.receive(wire.view_of(), mut events)?
+    assert events.len() == 2
+    assert events[0] == .Ping([104, 105])
+    assert events[1] == .Message(.Text("\u{e9}"))
+    assert server.encode_next_reply(TEST_WS_MASK)
+    assert std.bytes.eq(server.tx_view(), b"\x8a\x02hi")
+}
+
+priv fn assert_ws_server_rejection(wire: [u8], expected: WsError, reply: [u8])
+    needs { std.test.Asserts } {
+    let server = ws_engine(.Server, WsClientConfig {})
+    assert test_ws_recv_err(mut server, wire) is .Some(err) && err == expected
+    assert server.phase() is .Closed
+    assert server.encode_next_reply(TEST_WS_MASK)
+    assert !server.has_pending_reply()
+    assert std.bytes.eq(server.tx_view(), reply)
+}
+
+test "the WebSocket server separates mask and framing errors from invalid UTF-8" {
+    let protocol = b"\x88\x02\x03\xea"
+    let invalid = b"\x88\x02\x03\xef"
+    assert_ws_server_rejection(b"\x81\x02hi", .MalformedFrame, protocol)
+    assert_ws_server_rejection(b"\x89\x01", .MalformedFrame, protocol)
+    assert_ws_server_rejection(b"\x81\xfe\x00\x01", .MalformedFrame, protocol)
+    let text = http.ws_encode_frame(true, WS_OPCODE_TEXT, b"\xff", .Some(TEST_WS_MASK_A))
+    assert_ws_server_rejection(text.view_of(), .InvalidUtf8, invalid)
+    let reason = http.ws_encode_frame(true, WS_OPCODE_CLOSE, b"\x03\xe8\xff", .Some(TEST_WS_MASK))
+    assert_ws_server_rejection(reason.view_of(), .InvalidUtf8, invalid)
+    let code = http.ws_encode_frame(true, WS_OPCODE_CLOSE, b"\x03\xed\xff", .Some(TEST_WS_MASK))
+    assert_ws_server_rejection(code.view_of(), .MalformedFrame, protocol)
+}
+
+test "WebSocket server sends are unmasked in both the queue and scratch buffer" {
+    let server = ws_engine(.Server, WsClientConfig {})
+    server.send_text("a", TEST_WS_MASK)?
+    server.send_binary(b"\xff", TEST_WS_MASK)?
+    server.send_ping(b"p", TEST_WS_MASK)?
+    server.send_pong(b"q", TEST_WS_MASK)?
+    server.close(WsClose.normal(), TEST_WS_MASK)?
+    let wire = b"\x81\x01a\x82\x01\xff\x89\x01p\x8a\x01q\x88\x02\x03\xe8"
+    assert std.bytes.eq(server.tx_view(), wire)
+
+    let direct = ws_engine(.Server, WsClientConfig {})
+    let scratch = http.ws_encode_frame(true, WS_OPCODE_PING, b"", .None)
+    direct.send_text_into("x", TEST_WS_MASK, mut scratch)?
+    direct.close_into(.NoStatus, TEST_WS_MASK, mut scratch)?
+    assert std.bytes.eq(scratch.view_of(), b"\x89\x00\x81\x01x\x88\x00")
+    assert !direct.has_tx()
+}
+
 test "rejects protocol violations in incoming frames" {
     // Masked server frame -> Close(1002).
     let c1: WsClient = test_ws_open_client(WsClientConfig {})?
@@ -1857,7 +1945,7 @@ test "WsClient scratch send helpers, close paths, and partial-send tail spill" {
     let ref_wire: std.bytes.Bytes = http.ws_encode_frame(true, WS_OPCODE_TEXT, b"hello", Option.Some(TEST_WS_MASK_A))
     assert std.bytes.eq(scratch.view_of(), ref_wire.view_of())
 
-    // Empty-reason close_into (stack [u8; 2] path) matches normal close and transitions to Closing.
+    // A Close with an empty reason sends just the status and starts the closing handshake.
     scratch.clear()
     c.close_into(WsClose.normal(), TEST_WS_MASK_B, mut scratch)?
     assert c.phase() is WsPhase.Closing && !c.has_tx() && c.tx.cap() == 0u64
