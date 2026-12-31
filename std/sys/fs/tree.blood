@@ -1057,6 +1057,8 @@ priv enum LinkStep {
     Link { target: str },
     NonUtf8,
     Plain,
+    PlainDir,
+    PlainNonDir,
     Missing,
 }
 
