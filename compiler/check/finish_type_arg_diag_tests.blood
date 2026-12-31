@@ -1,0 +1,159 @@
+namespace blood.check
+
+priv fn rendered_type_arg_diag(src: str) -> (str, str) {
+    try {
+        let _ = ob_check_program(src)?
+        ("accepted", "")
+    } catch {
+        blood.Rejected { diags } => {
+            if diags.len() == 0 { return ("rejected:empty", "") }
+            let fix = blood.diag_fix(diags[0])
+            let names = blood.drive_core.slot_names_of(.None)
+            let row = blood.drive_core.diag_row(.Rejected { diags: [diags[0].clone()] }, names)
+            let msg = blood.drive_core.diag_row_message(row)
+            if diags.len() > 1 {
+                let extra = diags[1].code.name()
+                return ("${msg} [+${diags.len() - 1}:${extra}]", fix)
+            }
+            (msg, fix)
+        }
+        blood.Unsupported { feature, .. } => ("unsupported:${feature.name()}", "")
+    }
+}
+
+priv fn assert_explicit_only(msg: str, fix: str, want_tail: str) needs { std.test.Asserts } {
+    assert msg == "rejected type_argument: $want_tail"
+    assert fix == want_tail
+    assert !msg.contains("annotate")
+    assert !msg.contains("written")
+}
+
+test "phantom failure-set param omits result annotation hint across eager, deferred, and try" {
+    let hdr = """
+namespace t
+struct Boom {}
+fn run<E>(f: () -> u64 fails E) -> u64 fails E { f()? }
+fn run_fail<E>(f: () -> u64 fails E) -> u64 fails { Boom, E } { f()? }
+fn ok() -> u64 { 1u64 }
+"""
+    let one = "cannot infer the type argument for this call: name it at the call"
+
+    let (eager_msg, eager_fix) = rendered_type_arg_diag(
+        "${hdr}fn probe() -> u64 { let x: u64 = run(ok); x }\n",
+    )
+    assert_explicit_only(eager_msg, eager_fix, one)
+
+    let (def_msg, def_fix) = rendered_type_arg_diag(
+        "${hdr}fn probe() { let x = run(ok); let _ = x }\n",
+    )
+    assert_explicit_only(def_msg, def_fix, one)
+
+    let want_try = "rejected type_argument: this call's type arguments settle only after "
+    want_try.push("the `try` around it is checked, so its failures cannot reach the `catch`: ")
+    want_try.push("name its type arguments")
+    let (try_msg, try_fix) = rendered_type_arg_diag(
+        "${hdr}fn probe() { let r = try { run_fail(ok)? } catch { _ => 0u64 }; let _ = r }\n",
+    )
+    assert try_msg == want_try
+    assert try_fix == ""
+}
+
+test "unreachable generic param omits annotation hint while reachable and bounded params keep it" {
+    let hdr = """
+namespace t
+struct Boom {}
+trait Has<X> {}
+trait Pair<R, B> {}
+struct Src {}
+impl<X> Has<X> for Src {}
+impl<X> Pair<X, X> for Src {}
+fn ghost<T>() -> u64 { 0u64 }
+fn mixed<T, E>() -> T { $$v: T }
+fn mixed_rev<E, T>() -> T { $$v: T }
+fn make<T>() -> T { $$v: T }
+fn make_try<T>() -> T fails { Boom } { fail Boom {} }
+fn first<A, B>(a: A, b: B) -> A { let _ = a; let _ = b; $$v: A }
+fn keep<A: Has<B>, B>(a: A) -> A { let _ = a; $$v: A }
+fn with_arg<T, U>(x: U) -> T { let _ = x; $$v: T }
+fn chained<R: Has<M>, M: Has<T>, T>() -> R { $$v: R }
+fn reverse<T: Has<R>, R>() -> R { $$v: R }
+fn from_fixed<A: Pair<R, B>, B, R>(a: A) -> R { let _ = a; $$v: R }
+"""
+    let one = "cannot infer the type argument for this call: name it at the call"
+    let two = "cannot infer all 2 type arguments for this call: name them at the call"
+
+    let (g_msg, g_fix) = rendered_type_arg_diag("${hdr}fn probe() -> u64 { ghost() }\n")
+    assert_explicit_only(g_msg, g_fix, one)
+
+    let (gd_msg, gd_fix) = rendered_type_arg_diag(
+        "${hdr}fn probe() { let x = ghost(); let _ = x }\n",
+    )
+    assert_explicit_only(gd_msg, gd_fix, one)
+
+    let (m_msg, m_fix) = rendered_type_arg_diag("${hdr}fn probe() { let _ = mixed() }\n")
+    assert_explicit_only(m_msg, m_fix, two)
+
+    let (md_msg, md_fix) = rendered_type_arg_diag(
+        "${hdr}fn probe() -> u64 { let x = mixed(); let y: u64 = x; y }\n",
+    )
+    assert_explicit_only(md_msg, md_fix, two)
+
+    let (mr_msg, mr_fix) = rendered_type_arg_diag(
+        "${hdr}fn probe() -> u64 { let x = mixed_rev(); let y: u64 = x; y }\n",
+    )
+    assert_explicit_only(mr_msg, mr_fix, two)
+
+    let (k_msg, k_fix) = rendered_type_arg_diag(
+        "${hdr}fn probe() { let x: Src = keep(Src {}); let _ = x }\n",
+    )
+    assert_explicit_only(k_msg, k_fix, two)
+
+    let ind_src = "${hdr}fn probe() { let n = make(); let m = make(); first(n, m); "
+    ind_src.push("let _: u64 = n; let _: u64 = m }\n")
+    let (ind_msg, ind_fix) = rendered_type_arg_diag(ind_src)
+    assert_explicit_only(ind_msg, ind_fix, two)
+
+    let (alias_msg, _) = rendered_type_arg_diag(
+        "${hdr}fn probe() { let n = make(); first(n, n); let _: u64 = n }\n",
+    )
+    assert alias_msg.starts_with("rejected type_argument: ")
+    assert alias_msg.contains("or annotate the value's type")
+
+    let (r_msg, r_fix) = rendered_type_arg_diag("${hdr}fn probe() { let _ = reverse() }\n")
+    assert_explicit_only(r_msg, r_fix, two)
+
+    let (d_msg, _) = rendered_type_arg_diag("${hdr}fn probe() { let _ = make() }\n")
+    assert d_msg.contains("or annotate the value's type")
+
+    let (e_msg, _) = rendered_type_arg_diag("${hdr}fn probe() { make(); () }\n")
+    assert e_msg.contains("or annotate the value's type")
+
+    let (w_msg, _) = rendered_type_arg_diag("${hdr}fn probe() { let _ = with_arg(1u64) }\n")
+    assert w_msg.contains("or annotate the value's type")
+
+    let (c_msg, _) = rendered_type_arg_diag("${hdr}fn probe() { let _ = chained() }\n")
+    assert c_msg.contains("or annotate the value's type")
+
+    let (f_msg, _) = rendered_type_arg_diag("${hdr}fn probe() { let _ = from_fixed(Src {}) }\n")
+    assert f_msg.contains("or annotate the value's type")
+
+    let want_try = "rejected type_argument: this call's type arguments settle only after "
+    want_try.push("the `try` around it is checked, so its failures cannot reach the `catch`: ")
+    want_try.push("name its type arguments or annotate its result")
+    let (t_msg, _) = rendered_type_arg_diag(
+        "${hdr}fn probe() { let r = try { make_try()? } catch { _ => 0u64 }; let _ = r }\n",
+    )
+    assert t_msg == want_try
+}
+
+test "return reachability terminates safely on cyclic and malformed type ids" {
+    let cyclic = fx_sig(
+        [.Slice { elem: blood.Ordinal.of(0) }, .Param { index: 99 }],
+        .Test { params: [] },
+    )
+    cyclic.generics = [blood.SigGeneric { bounds: [] }]
+    let open: Vec<TypeArgSlot> = [.Fresh]
+    assert has_open_param_unreachable_from_ret(cyclic, blood.Ordinal.of(0), open.view_of())
+    assert has_open_param_unreachable_from_ret(cyclic, blood.Ordinal.of(1), open.view_of())
+    assert has_open_param_unreachable_from_ret(cyclic, blood.Ordinal.of(99), open.view_of())
+}

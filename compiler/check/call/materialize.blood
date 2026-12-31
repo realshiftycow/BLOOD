@@ -1060,14 +1060,48 @@ pub fn fn_call_finish(env: Env, mut s: State, r: Request, t: Target, inf: Infer,
                 }
                 if defaulted.open() {
                     infer_reject_own_open_lit(env, mut s, work, .ExclusiveRoot)?
-                    fail reject(at, blood.Code.TypeArgument, [blood.DiagArg.Word { text: "this call's type arguments settle only after the `try` around it is checked, so its failures cannot reach the `catch`: name its type arguments or annotate its result" }])
+                    let slots = type_arg_slots_of_binds(mut s, defaulted.binds.view_of())
+                    let text = "this call's type arguments settle only after the `try` around it "
+                    text.push("is checked, so its failures cannot reach the `catch`: ")
+                    text.push("name its type arguments")
+                    if !has_open_param_unreachable_from_ret(t.sig, ret, slots.view_of()) {
+                        text.push(" or annotate its result")
+                    }
+                    fail reject(at, blood.Code.TypeArgument, [blood.DiagArg.Word { text }])
                 }
                 work = defaulted
             } else {
                 return elab_defer_call(env, mut s, r, t, work, checked, ret, raised, intrinsic)?
             }
         }
-        infer_finish(env, mut s, t.sig, t.path, work, ret, expected_wire, at)?
+        try { infer_finish(env, mut s, t.sig, t.path, work, ret, expected_wire, at)? } catch {
+            blood.Rejected { diags } => {
+                if diags.len() == 1
+                    && diags[0].code is .TypeArgument
+                    && diags[0].site == at
+                    && diags[0].args.len() == 2
+                    && diags[0].args[0] is .Num { n: want }
+                    && diags[0].args[1] is .Num { n: got }
+                    && want == work.binds.len()
+                    && want > got
+                {
+                    infer_sync_vars(mut s, mut work)?
+                    let solved = work.fixed()
+                    if open_bind_count(solved.view_of()) > want - got {
+                        let _ = bound_solve(env, mut s, t.sig, t.path, mut solved, at, 0)?
+                        for i in 0..work.binds.len() {
+                            if solved[i] is .Some(ty) { work.binds[i] = .Fixed { ty } }
+                        }
+                    }
+                    let slots = type_arg_slots_of_binds(mut s, work.binds.view_of())
+                    if has_open_param_unreachable_from_ret(t.sig, ret, slots.view_of()) {
+                        fail reject(at, .TypeArgument, type_arg_explicit_args(want, got))
+                    }
+                }
+                fail blood.Rejected { diags }
+            }
+            _ => ?
+        }
     } else {
         infer_finish(env, mut s, t.sig, t.path, inf, ret, expected_wire, at)?
     }

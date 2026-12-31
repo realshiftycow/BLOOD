@@ -120,7 +120,21 @@ priv fn elab_finish_call(env: Env, mut s: State, move pc: PendingCall) fails { b
         let tid = try { elab_zonk_or_reject(mut s, cty, pc.at, blood.Code.TypeArgument)? } catch {
             blood.Rejected { diags } => {
                 if diags.len() == 1 && diags[0].code is blood.Code.TypeArgument {
-                    fail reject(pc.at, blood.Code.TypeArgument, [blood.DiagArg.Num { n: pc.args_cty.len() }, blood.DiagArg.Num { n: args.len() }])
+                    let want = pc.args_cty.len()
+                    let got = args.len()
+                    let slots: Vec<TypeArgSlot> = Vec.with_capacity(want)
+                    for _ in 0..got { slots.push(.Fixed) }
+                    for j in got..want {
+                        slots.push(type_arg_slot_of_ty(mut s, pc.args_cty[j]))
+                    }
+                    let dargs: Vec<blood.DiagArg> = if has_open_param_unreachable_from_ret(
+                        pc.target.sig, pc.ret, slots.view_of(),
+                    ) {
+                        type_arg_explicit_args(want, got)
+                    } else {
+                        [.Num { n: want }, .Num { n: got }]
+                    }
+                    fail reject(pc.at, blood.Code.TypeArgument, dargs)
                 }
                 fail blood.Rejected { diags }
             }
@@ -536,4 +550,116 @@ pub fn elab_join_nodes(env: Env, mut s: State, a: u32, b: u32, rel: Rel, origin:
     elab_join_arm_as(env, mut s, mut join, b, rel, origin, code)?
     if !ty_open(mut s, join) { let _ = node_ty(mut s, a)? }
     join
+}
+
+/// Binding state of one callee type parameter for return-reachability diagnostics.
+priv enum TypeArgSlot {
+    Fixed
+    Fresh
+    Open {
+        priv roots: Vec<blood.UVarId>
+    }
+}
+
+priv fn type_arg_slot_of_ty(mut s: State, ty: blood.TyId) -> TypeArgSlot {
+    let roots: Vec<blood.UVarId> = []
+    elab_collect_open_roots(mut s, ty, mut roots)
+    if roots.len() == 0 { .Fixed } else { .Open { roots } }
+}
+
+priv fn type_arg_slots_of_binds(mut s: State, binds: [Bind]) -> Vec<TypeArgSlot> {
+    let out: Vec<TypeArgSlot> = Vec.with_capacity(binds.len())
+    for b in binds {
+        out.push(match b {
+            .Fixed => .Fixed
+            .Open => .Fresh
+            .Var { var } => type_arg_slot_of_ty(mut s, InferTable.ty_of(s.elab.inf, var))
+        })
+    }
+    out
+}
+
+/// Whether any open slot in `slots` cannot be newly constrained by annotating `ret` in `sig`.
+/// Propagates only from open slots (fixed slots carry no new information), closed transitively
+/// over `sig.generics` bounds, fixed-owner bounds mentioning a newly reached open slot, and
+/// shared canonical unbound `UVarId` roots.
+priv fn has_open_param_unreachable_from_ret(
+    sig: blood.Sig,
+    ret: blood.TyId,
+    slots: [TypeArgSlot],
+) -> bool {
+    let gcount = sig.generics.len()
+    let limit = if slots.len() < gcount { slots.len() } else { gcount }
+    if limit == 0 { return false }
+    let reached = Vec.filled(limit, false)
+    let known_roots: Vec<blood.UVarId> = []
+    let seen = TypeVisit { limit: sig.types.nodes.len() }
+    let work: Vec<blood.TyId> = [ret]
+    let queued: Vec<u64> = []
+    let wi: u64 = 0
+    let qi_head: u64 = 0
+    while wi < work.len() || qi_head < queued.len() {
+        let pi = if qi_head < queued.len() {
+            let next = queued[qi_head]
+            qi_head += 1
+            next
+        } else {
+            let k = blood.Ordinal.index(work[wi])
+            wi += 1
+            if !type_visit_mark(mut seen, k) { continue }
+            let .Param { index } = sig.types.nodes[k] else {
+                let ci: u64 = 0
+                while blood.ty_child_at(sig.types.nodes[k], ci) is .Some(child) {
+                    work.push(child)
+                    ci += 1
+                }
+                continue
+            }
+            index.to_u64()
+        }
+        if pi >= limit || reached[pi] || slots[pi] is .Fixed { continue }
+        reached[pi] = true
+        let pidx = pi.to_u32()
+        for b in sig.generics[pi].bounds {
+            work.append_cloned(b.args)
+        }
+        for fi in 0..limit {
+            if !(slots[fi] is .Fixed) { continue }
+            for b in sig.generics[fi].bounds {
+                if b.args.any({ a => sig_ty_mentions_param(sig.types, a, pidx) }) {
+                    work.append_cloned(b.args)
+                }
+            }
+        }
+        if slots[pi] is .Open { roots } {
+            for r in roots {
+                if !known_roots.contains(r) { known_roots.push(r) }
+            }
+            for qi in 0..limit {
+                if !reached[qi]
+                    && slots[qi] is .Open { roots: qroots }
+                    && qroots.len() != 0
+                    && qroots.all({ r => known_roots.contains(r) })
+                {
+                    queued.push(qi)
+                }
+            }
+        }
+    }
+    for i in 0..limit {
+        if !(slots[i] is .Fixed) && !reached[i] { return true }
+    }
+    false
+}
+
+/// `Code.TypeArgument` evidence when an unsolved parameter cannot be inferred from the result:
+/// keeps `(want, got)` counts and appends a trailing `Word` so renderers omit the annotation hint
+/// without mislabeling inferred or prefix-resolved slots as written.
+priv fn type_arg_explicit_args(want: u64, got: u64) -> Vec<blood.DiagArg> {
+    let text = if want == 1 {
+        "cannot infer the type argument for this call: name it at the call"
+    } else {
+        "cannot infer all $want type arguments for this call: name them at the call"
+    }
+    [.Num { n: want }, .Num { n: got }, .Word { text }]
 }
