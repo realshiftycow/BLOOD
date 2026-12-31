@@ -5,6 +5,7 @@ on:
   # Requires the pinned windows-x86_64 seed in .github/release/seed.json.
   pull_request:
     branches: [dev]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "tools/install/*.ps1"
       - "std/sys/pal/win/**"
@@ -105,7 +106,7 @@ jobs:
   # ---------------------------------------------------------------------------
   windows-scope:
     name: Windows PR scope
-    if: inputs.release_sha == '' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+    if: inputs.release_sha == '' && ((github.event_name == 'pull_request' && github.event.pull_request.draft == false) || github.event_name == 'workflow_dispatch')
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
@@ -714,6 +715,14 @@ jobs:
           git config --global core.eol lf
           git config --global core.symlinks false
 
+      - name: Add Windows Defender exclusions for CI workspace and temp
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\blood-ci-tools", (Join-Path $env:LOCALAPPDATA "blood"))) {
+            if ([string]::IsNullOrWhiteSpace($p)) { continue }
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
+          }
+
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -736,14 +745,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: pwsh -NoProfile -File .github/release/seed-windows.ps1 -Mode preflight
-
-      - name: Add Windows Defender exclusions for CI workspace and temp
-        run: |
-          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\blood-ci-tools", (Join-Path $env:LOCALAPPDATA "blood"))) {
-            if ([string]::IsNullOrWhiteSpace($p)) { continue }
-            New-Item -ItemType Directory -Force -Path $p | Out-Null
-            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
-          }
 
       - name: Locate MSVC & Windows 11 SDK (vswhere + Enter-VsDevShell amd64)
         run: |
@@ -837,15 +838,30 @@ jobs:
           New-Item -ItemType Directory -Force -Path $b1Dir | Out-Null
           $b1Blood = Join-Path $b1Dir "blood.exe"
           $b1Bdev = Join-Path $b1Dir "bdev.exe"
-          & $env:B0_BLOOD build blood.drive.main -o $b1Blood
-          if ($LASTEXITCODE -ne 0) { throw "B0 build blood.drive.main failed ($LASTEXITCODE)" }
+          $ramGib = [math]::Round([GC]::GetGCMemoryInfo().TotalAvailableMemoryBytes / 1GB, 1)
+          Write-Host "win-timing: host cpus=$([Environment]::ProcessorCount) ram_gib=$ramGib"
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          & $env:B0_BLOOD --self-profile-json build blood.drive.main -o $b1Blood
+          $rc = $LASTEXITCODE
+          $sw.Stop()
+          Write-Host "win-timing: step=b0-build-blood elapsed_ms=$($sw.ElapsedMilliseconds) exit=$rc"
+          if ($rc -ne 0) { throw "B0 build blood.drive.main failed ($rc)" }
           $prevCache = $env:BLOOD_CACHE_DIR
           try {
             $env:BLOOD_CACHE_DIR = $b1Db
-            & $b1Blood build --dev bdev.main -o $b1Bdev
-            if ($LASTEXITCODE -ne 0) { throw "B1 build bdev.main failed ($LASTEXITCODE)" }
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            & $b1Blood --self-profile-json build --dev bdev.main -o $b1Bdev
+            $rc = $LASTEXITCODE
+            $sw.Stop()
+            Write-Host "win-timing: step=b1-build-bdev elapsed_ms=$($sw.ElapsedMilliseconds) exit=$rc"
+            if ($rc -ne 0) { throw "B1 build bdev.main failed ($rc)" }
+            # build --std-store uses the NoStore route, which disables --self-profile-json output.
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
             & $b1Blood build --std-store $stdStore
-            if ($LASTEXITCODE -ne 0) { throw "B1 build --std-store failed ($LASTEXITCODE)" }
+            $rc = $LASTEXITCODE
+            $sw.Stop()
+            Write-Host "win-timing: step=b1-build-std-store elapsed_ms=$($sw.ElapsedMilliseconds) exit=$rc"
+            if ($rc -ne 0) { throw "B1 build --std-store failed ($rc)" }
           } finally {
             if ($null -eq $prevCache) { Remove-Item -LiteralPath "Env:BLOOD_CACHE_DIR" -ErrorAction SilentlyContinue } else { $env:BLOOD_CACHE_DIR = $prevCache }
           }
@@ -856,8 +872,12 @@ jobs:
       - name: Gate 2 — Clean-room official packages (MSVC)
         timeout-minutes: 25
         run: |
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
           & $env:B1_BDEV ci clean-room --blood $env:B1_BLOOD --std-store $env:B1_STD_STORE
-          if ($LASTEXITCODE -ne 0) { throw "Windows clean-room failed ($LASTEXITCODE)" }
+          $rc = $LASTEXITCODE
+          $sw.Stop()
+          Write-Host "win-timing: step=clean-room elapsed_ms=$($sw.ElapsedMilliseconds) exit=$rc"
+          if ($rc -ne 0) { throw "Windows clean-room failed ($rc)" }
 
   # ---------------------------------------------------------------------------
   # 2A. Cold Bootstrap Stage A (Linux 32-vCPU): emit native Win64 LLVM IR shards
