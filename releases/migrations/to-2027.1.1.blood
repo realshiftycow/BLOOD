@@ -16,6 +16,12 @@
 //   into `Result` also now rejects when `f` and `cb` yield two distinct error
 //   types, and `??` or `try` on a direct `@inline` closure forwarding an open
 //   `fails E` row is rejected with `unhandled_failure`.
+// - Compatible signature changes (no caller edits needed, kept out of `.Note` to
+//   avoid noisy rewrite output): forward callback `fails E` (using canonical
+//   `(...) -> ...` callable syntax) on `std.Vec.for_each`, `std.Vec.fold`,
+//   `std.Vec.filter`, `std.Vec.find_index`, `std.Vec.any`, `std.Vec.all`,
+//   `std.Vec.find`, `std.Vec.count`, `std.slice.for_each`, and
+//   `std.Option.unwrap_or_else`.
 
 Migration {
     schema_version: 1
